@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `adapters::actix::spa_handler`: a ready-made Actix handler that also forwards request bodies.
+- `embed_spa!()` works without `heisenberg.toml` when the frontend is in `./web` or `./frontend`.
+- `embed_spa!("name")` also matches a single named `[spa]` table.
+
+### Changed
+
+- **Axum routes take precedence over the SPA.** Previously `/*` also captured routes outside `/api`, such as `/health`.
+- Proxied redirects are returned to the browser (Axum and Actix) instead of being followed by the proxy.
+- Debug builds compile before the frontend has been built. Release builds still fail if the assets are missing.
+- When nothing has been built yet, the output directory is guessed from `package.json` (`dist` unless the framework uses another), consistently across the macro, library, and CLI.
+- `health_check_interval` and `process_startup_timeout` are now applied. The interval's default changed from 5s to 500ms, matching the previous behavior.
+- The default proxy timeout is 30s, as documented, instead of 10s.
+- Requires `rust-embed` 8.6 or later.
+
+### Fixed
+
+- `cargo heisenberg build --release` and `cargo heisenberg run --no-tui` no longer need an extra `--`.
+- The CLI reports a malformed `heisenberg.toml` instead of ignoring it.
+- `cargo heisenberg init` writes the output directory that exists instead of always `build`.
+- The TUI no longer crashes in very small terminals.
+- WebSocket proxying negotiates subprotocols, which Vite's HMR client requires.
+- The Axum/Tower proxy forwards the request method and body instead of sending every request as an empty GET.
+- The proxy no longer forwards hop-by-hop headers, and reports truncated dev server responses instead of returning an empty body.
+- The Tower service calls the inner service instance that was polled ready.
+- The Actix proxy forwards the method, headers, and query string.
+- Actix and Rocket strip the route prefix in embed mode, pick the most specific route, and no longer match `/administrator` against `/admin/*`.
+- Dev servers, including processes started by `npm`, are stopped on exit.
+- `mode_override` and `proxy_timeout` are applied.
+- Dev server ports are no longer taken from `preview` scripts or unrelated blocks of `vite.config.js`, and are inferred when `heisenberg.toml` omits `dev_server`.
+- Embedded files with percent-encoded names are found.
+- Common asset types such as `.wasm`, `.webp`, and `.txt` get the correct MIME type.
+- The router no longer caches every requested path, which grew without limit.
+
 ## [0.6.1] - 2026-10-18
 
 ### Security

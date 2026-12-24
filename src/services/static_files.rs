@@ -5,7 +5,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
 use rust_embed::RustEmbed;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio::fs;
 
 type Body = Full<Bytes>;
@@ -136,26 +136,7 @@ impl StaticFileService {
 
     /// Detect MIME type from file extension
     fn detect_mime_type(&self, path: &str) -> &'static str {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("");
-
-        match ext {
-            "html" => "text/html; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "js" | "mjs" => "application/javascript; charset=utf-8",
-            "json" => "application/json",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "ico" => "image/x-icon",
-            _ => "application/octet-stream",
-        }
+        crate::utils::mime::detect_mime_type(path)
     }
 }
 

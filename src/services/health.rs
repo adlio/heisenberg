@@ -10,6 +10,7 @@ use tracing::{debug, info};
 pub struct HealthChecker {
     target_url: String,
     client: reqwest::Client,
+    poll_interval: Duration,
 }
 
 impl HealthChecker {
@@ -21,7 +22,14 @@ impl HealthChecker {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
+            poll_interval: Duration::from_millis(500),
         }
+    }
+
+    /// Set how often `wait_for_healthy` checks the server
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
     }
 
     /// Check if the target server is healthy
@@ -76,7 +84,7 @@ impl HealthChecker {
                 return Ok(());
             }
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(self.poll_interval).await;
         }
 
         let help_msg = format!("• Check if the dev server process is actually running\n• Look for error messages in the terminal output above\n• Verify the dev command in package.json is correct\n• Try running 'npm run dev' manually in {} to see errors\n• Some servers need more time - SvelteKit typically takes 5-10 seconds", 

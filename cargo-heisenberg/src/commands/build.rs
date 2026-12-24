@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use heisenberg::config::{HeisenbergConfig, SpaConfig};
+use heisenberg::config::SpaConfig;
 use std::path::Path;
 use std::process::Command;
 
@@ -12,17 +12,10 @@ pub fn run(cargo_args: Vec<String>) -> Result<()> {
 
 /// Run the build command in the specified directory.
 pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
-    let config_path = base_dir.join("heisenberg.toml");
-
-    // Try to load config, or use smart defaults
-    let spas = if let Ok(config) = HeisenbergConfig::from_file(&config_path) {
-        let spa_configs = config.spas();
-        if spa_configs.is_empty() {
-            anyhow::bail!("No SPA configurations found in heisenberg.toml");
-        }
-        spa_configs.into_iter().cloned().collect::<Vec<_>>()
-    } else {
-        vec![infer_spa_config(base_dir)?]
+    // Load the config, or infer it from the project structure
+    let spas = match infer::load_config(base_dir)? {
+        Some(spas) => spas,
+        None => vec![infer_spa_config(base_dir)?],
     };
 
     // Build all SPAs
@@ -69,7 +62,11 @@ fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
         }
     }
 
-    let build_cmd = spa.build_command.as_deref().unwrap_or("npm run build");
+    let build_cmd = spa
+        .build_command
+        .clone()
+        .or_else(|| infer::infer_build_command(&working_dir))
+        .unwrap_or_else(|| "npm run build".to_string());
 
     println!("🏗️  Building frontend: {}", build_cmd);
 

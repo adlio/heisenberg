@@ -39,9 +39,10 @@
 //!
 //! ## Mode Detection
 //!
-//! - **Proxy Mode**: `cargo run` → Forward to frontend dev server
-//! - **Embed Mode**: `cargo build --release` → Serve embedded assets
-//! - **Override**: `HEISENBERG_MODE=embed|proxy` environment variable
+//! - **Proxy Mode**: `cargo heisenberg run` → Forward to frontend dev server
+//! - **Embed Mode**: `cargo run` or a compiled binary → Serve embedded assets
+//! - **Override**: `HEISENBERG_MODE=embed|proxy` environment variable, or
+//!   [`Heisenberg::mode_override`], which takes precedence
 
 #![warn(missing_docs)]
 

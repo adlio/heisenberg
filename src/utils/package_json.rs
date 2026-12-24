@@ -26,7 +26,10 @@ pub fn infer_from_working_dir(working_dir: &Path) -> Result<InferredConfig, Heis
         read_vite_config_port(working_dir).unwrap_or_else(|| infer_dev_port(&package_json));
 
     Ok(InferredConfig {
-        working_dir: working_dir.to_path_buf(),
+        working_dir: package_json_path
+            .parent()
+            .unwrap_or(working_dir)
+            .to_path_buf(),
         package_json_path,
         dev_command,
         dev_port,
@@ -48,7 +51,24 @@ pub fn infer_output_dir(working_dir: &Path) -> PathBuf {
             return path;
         }
     }
-    working_dir.join("build")
+    working_dir.join(default_output_subdir(working_dir))
+}
+
+/// Guess the output directory of a frontend that hasn't been built yet
+///
+/// Keep in sync with `default_output_subdir` in heisenberg-macros.
+fn default_output_subdir(working_dir: &Path) -> &'static str {
+    let package_json =
+        std::fs::read_to_string(working_dir.join("package.json")).unwrap_or_default();
+    let uses = |package: &str| package_json.contains(&format!("\"{}\"", package));
+
+    if uses("@sveltejs/kit") || uses("react-scripts") {
+        "build"
+    } else if uses("next") {
+        ".next"
+    } else {
+        "dist"
+    }
 }
 
 /// Inferred configuration from package.json
@@ -68,6 +88,26 @@ pub struct InferredConfig {
 
 /// Infer working directory from build directory path
 fn infer_working_dir(build_dir: &Path) -> Result<PathBuf, HeisenbergError> {
+    // Before the first build, look for the frontend that will create the directory
+    if !build_dir.exists() {
+        let existing_ancestor = build_dir
+            .ancestors()
+            .skip(1)
+            .map(|dir| {
+                if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                }
+            })
+            .find(|dir| dir.exists());
+        if let Some(dir) = existing_ancestor {
+            if dir.join("package.json").exists() {
+                return Ok(dir.to_path_buf());
+            }
+        }
+    }
+
     let build_dir = build_dir
         .canonicalize()
         .map_err(|e| HeisenbergError::config(
@@ -145,52 +185,71 @@ fn parse_package_json(path: &Path) -> Result<PackageJson, HeisenbergError> {
     })
 }
 
+/// Find the script that starts the dev server
+fn find_dev_script(package_json: &PackageJson) -> Option<&str> {
+    ["dev", "start", "serve"]
+        .into_iter()
+        .find(|name| package_json.scripts.contains_key(*name))
+        .or_else(|| {
+            package_json
+                .scripts
+                .keys()
+                .map(String::as_str)
+                .filter(|name| name.starts_with("dev:"))
+                .min()
+        })
+}
+
 /// Infer development command from package.json scripts
 fn infer_dev_command(package_json: &PackageJson) -> Vec<String> {
-    // Priority order for dev commands
-    let command_priorities = ["dev", "start", "serve"];
-
-    for cmd in &command_priorities {
-        if package_json.scripts.contains_key(*cmd) {
-            return vec!["npm".to_string(), "run".to_string(), cmd.to_string()];
-        }
-    }
-
-    // Look for any script starting with "dev:"
-    for name in package_json.scripts.keys() {
-        if name.starts_with("dev:") {
-            return vec!["npm".to_string(), "run".to_string(), name.clone()];
-        }
-    }
-
-    // Default fallback
-    vec!["npm".to_string(), "run".to_string(), "dev".to_string()]
+    let script = find_dev_script(package_json).unwrap_or("dev");
+    vec!["npm".to_string(), "run".to_string(), script.to_string()]
 }
 
 /// Infer development server port from package.json scripts
 fn infer_dev_port(package_json: &PackageJson) -> u16 {
-    // Look for port numbers in dev scripts
-    for script in package_json.scripts.values() {
-        if let Some(port) = extract_port_from_script(script) {
+    let dev_script = find_dev_script(package_json);
+
+    // Trust the dev script first. Others, like "preview", may use another port.
+    if let Some(script) = dev_script.and_then(|name| package_json.scripts.get(name)) {
+        if let Some(port) =
+            extract_port_from_script(script).or_else(|| default_port_for_script(script))
+        {
             return port;
         }
     }
 
-    // Common defaults based on tools
-    for script in package_json.scripts.values() {
-        if script.contains("vite") {
-            return 5173; // Vite default
-        }
-        if script.contains("webpack") || script.contains("react-scripts") {
-            return 3000; // CRA/Webpack default
-        }
-        if script.contains("next") {
-            return 3000; // Next.js default
-        }
-    }
+    // The dev script may delegate to another one, so check the rest in a stable order
+    let mut others: Vec<(&String, &String)> = package_json
+        .scripts
+        .iter()
+        .filter(|(name, _)| !name.starts_with("preview"))
+        .collect();
+    others.sort_by_key(|(name, _)| (!name.starts_with("dev"), *name));
 
-    // Final fallback
-    5173 // Vite default as most common modern tool
+    others
+        .iter()
+        .find_map(|(_, script)| extract_port_from_script(script))
+        .or_else(|| {
+            others
+                .iter()
+                .find_map(|(_, script)| default_port_for_script(script))
+        })
+        .unwrap_or(5173) // Vite default as most common modern tool
+}
+
+/// Default port of the tool used in a script
+fn default_port_for_script(script: &str) -> Option<u16> {
+    if script.contains("vite") {
+        Some(5173)
+    } else if script.contains("webpack")
+        || script.contains("react-scripts")
+        || script.contains("next")
+    {
+        Some(3000)
+    } else {
+        None
+    }
 }
 
 /// Try to read port from vite.config.js
@@ -203,21 +262,51 @@ fn read_vite_config_port(working_dir: &Path) -> Option<u16> {
             // Remove all whitespace and newlines to handle any formatting
             let normalized: String = content.chars().filter(|c| !c.is_whitespace()).collect();
 
-            // Look for "port:" followed by digits
-            if let Some(pos) = normalized.find("port:") {
-                let after = &normalized[pos + 5..];
-                let port_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(port) = port_str.parse::<u16>() {
-                    return Some(port);
-                }
+            if let Some(port) = find_server_port(&normalized) {
+                return Some(port);
             }
         }
     }
     None
 }
 
+/// Find `server.port` in a Vite config that has had its whitespace removed
+///
+/// Ports of nested blocks (`server.hmr`) and other blocks (`preview`) are ignored.
+fn find_server_port(config: &str) -> Option<u16> {
+    let is_key_start = |pos: usize| {
+        config[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '$')
+    };
+
+    let (server, _) = config
+        .match_indices("server:{")
+        .find(|&(pos, _)| is_key_start(pos))?;
+    let body_start = server + "server:{".len();
+
+    let mut depth = 0usize;
+    for (offset, c) in config[body_start..].char_indices() {
+        let pos = body_start + offset;
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return None,
+            '}' => depth -= 1,
+            'p' if depth == 0 && is_key_start(pos) => {
+                if let Some(value) = config[pos..].strip_prefix("port:") {
+                    let digits = value.find(|c: char| !c.is_ascii_digit());
+                    return value[..digits.unwrap_or(value.len())].parse().ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Extract port number from a script command
-fn extract_port_from_script(script: &str) -> Option<u16> {
+pub(crate) fn extract_port_from_script(script: &str) -> Option<u16> {
     // Look for --port, -p, or PORT= patterns
     let patterns = ["--port ", "--port=", "-p ", "-p=", "PORT="];
 
@@ -518,6 +607,67 @@ mod tests {
         assert_eq!(read_vite_config_port(temp_dir.path()), None);
     }
 
+    #[test]
+    fn test_find_server_port_ignores_other_blocks() {
+        for (config, expected) in [
+            ("{preview:{port:4173},server:{port:3001}}", Some(3001)),
+            ("{server:{hmr:{port:24678},port:3001}}", Some(3001)),
+            ("{server:{hmr:{port:24678}}}", None),
+            ("{preview:{port:4173}}", None),
+            ("{server:{strictPort:true,port:3001}}", Some(3001)),
+            ("{server:{port:PORT}}", None),
+        ] {
+            assert_eq!(find_server_port(config), expected, "{config}");
+        }
+    }
+
+    #[test]
+    fn test_infer_dev_port_ignores_preview_port() {
+        let pkg = |scripts: &[(&str, &str)]| PackageJson {
+            scripts: scripts
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            name: None,
+            version: None,
+        };
+        let preview = ("preview", "vite preview --port 4173");
+
+        assert_eq!(infer_dev_port(&pkg(&[("dev", "vite"), preview])), 5173);
+        // The dev script delegates to another script
+        assert_eq!(
+            infer_dev_port(&pkg(&[
+                ("dev", "run-p dev:*"),
+                ("dev:web", "vite --port 4200"),
+                preview
+            ])),
+            4200
+        );
+    }
+
+    #[test]
+    fn test_infer_from_unbuilt_and_custom_build_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+        let scripts = r#"{"scripts":{"dev":"vite --port 4200"}}"#;
+        fs::write(temp_dir.path().join("package.json"), scripts).unwrap();
+
+        // Not built yet
+        for dir in ["dist", ".svelte-kit/output"] {
+            let inferred = infer_from_build_dir(&temp_dir.path().join(dir)).unwrap();
+            assert_eq!(inferred.dev_port, 4200);
+            assert_eq!(inferred.working_dir, temp_dir.path());
+        }
+
+        // Built into a directory with an unrecognized name
+        let custom = temp_dir.path().join("custom-build");
+        fs::create_dir(&custom).unwrap();
+        let inferred = infer_from_build_dir(&custom).unwrap();
+        assert_eq!(
+            inferred.working_dir,
+            temp_dir.path().canonicalize().unwrap()
+        );
+    }
+
     // ==================== infer_output_dir tests ====================
 
     #[test]
@@ -562,7 +712,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
 
         let result = infer_output_dir(temp_dir.path());
-        assert!(result.ends_with("build"));
+        assert!(result.ends_with("dist"));
     }
 
     // ==================== infer_working_dir tests ====================

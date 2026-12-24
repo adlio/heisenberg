@@ -1,8 +1,8 @@
 //! Tower service implementation
 
 use crate::core::config::Heisenberg;
-use crate::core::mode::{detect_mode, Mode};
-use crate::core::router::Router;
+use crate::core::mode::Mode;
+use crate::core::router::{strip_route_prefix, Router};
 use crate::services::process::ProcessManager;
 use crate::services::proxy::ProxyService;
 use http_body_util::BodyExt;
@@ -11,7 +11,7 @@ use hyper::{Request, Response};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tower::Service;
 #[cfg(feature = "logging")]
@@ -21,9 +21,9 @@ use tracing::debug;
 #[derive(Clone)]
 pub struct HeisenbergService<S> {
     inner: S,
-    router: Arc<Mutex<Router>>,
+    router: Arc<Router>,
     mode: Mode,
-    proxy_services: Arc<Mutex<HashMap<String, Arc<ProxyService>>>>,
+    proxy_services: Arc<HashMap<String, Arc<ProxyService>>>,
     #[allow(dead_code)] // Kept alive for Drop cleanup
     process_manager: Option<Arc<ProcessManager>>,
 }
@@ -35,7 +35,7 @@ impl<S> HeisenbergService<S> {
         config: Heisenberg,
         process_manager: Option<Arc<ProcessManager>>,
     ) -> Result<Self, crate::error::HeisenbergError> {
-        let mode = detect_mode();
+        let mode = config.mode();
         let router = Router::new(config.routes().to_vec(), mode)?;
 
         // Pre-create proxy services for proxy mode
@@ -43,16 +43,19 @@ impl<S> HeisenbergService<S> {
 
         if mode == Mode::Proxy {
             for route in config.routes() {
-                let proxy = Arc::new(ProxyService::new(route.dev_proxy_url.clone()));
+                let proxy = Arc::new(ProxyService::with_timeout(
+                    route.dev_proxy_url.clone(),
+                    config.global_settings().proxy_timeout,
+                ));
                 proxy_services.insert(route.pattern.clone(), proxy);
             }
         }
 
         Ok(Self {
             inner,
-            router: Arc::new(Mutex::new(router)),
+            router: Arc::new(router),
             mode,
-            proxy_services: Arc::new(Mutex::new(proxy_services)),
+            proxy_services: Arc::new(proxy_services),
             process_manager,
         })
     }
@@ -77,8 +80,9 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner_service = inner;
+        // Call the instance that poll_ready() prepared; a fresh clone isn't ready
+        let clone = self.inner.clone();
+        let mut inner_service = std::mem::replace(&mut self.inner, clone);
         let router = self.router.clone();
         let mode = self.mode;
         let proxy_services = self.proxy_services.clone();
@@ -101,12 +105,17 @@ where
             // Skip common API prefixes - let inner service handle them
             let is_api_path = path.starts_with("/api/") || path == "/api";
 
-            // Try to match against Heisenberg routes (but skip API paths)
-            let route_match = if !is_api_path {
-                let mut router_guard = router.lock().unwrap();
-                router_guard.match_route(&path).cloned()
-            } else {
+            // Axum sets MatchedPath when the app has its own route for this path,
+            // which wins over the SPA's wildcard
+            let has_app_route = req
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .is_some();
+
+            let route_match = if is_api_path || has_app_route {
                 None
+            } else {
+                router.match_route(&path).cloned()
             };
 
             if let Some(route_config) = route_match {
@@ -120,10 +129,7 @@ where
                             #[cfg(feature = "logging")]
                             debug!("WebSocket upgrade detected, proxying to dev server");
 
-                            let proxy = {
-                                let proxy_services = proxy_services.lock().unwrap();
-                                proxy_services.get(&route_config.pattern).cloned()
-                            };
+                            let proxy = proxy_services.get(&route_config.pattern).cloned();
                             if let Some(proxy) = proxy {
                                 match proxy.proxy_websocket(req).await {
                                     Ok(response) => {
@@ -146,10 +152,7 @@ where
                             }
                         }
 
-                        let proxy = {
-                            let proxy_services = proxy_services.lock().unwrap();
-                            proxy_services.get(&route_config.pattern).cloned()
-                        };
+                        let proxy = proxy_services.get(&route_config.pattern).cloned();
                         if let Some(proxy) = proxy {
                             println!(
                                 "→ {} {} → {}",
@@ -157,7 +160,29 @@ where
                                 path,
                                 route_config.dev_proxy_url
                             );
-                            match proxy.proxy_request(&path, query.as_deref(), &headers).await {
+                            let (parts, body) = req.into_parts();
+                            let body = match body.collect().await {
+                                Ok(body) => body.to_bytes(),
+                                Err(e) => {
+                                    return Ok(Response::builder()
+                                        .status(400)
+                                        .body(B::from(Bytes::from(format!(
+                                            "Failed to read request body: {}",
+                                            e
+                                        ))))
+                                        .unwrap());
+                                }
+                            };
+                            match proxy
+                                .proxy_request_with_body(
+                                    parts.method,
+                                    &path,
+                                    query.as_deref(),
+                                    &headers,
+                                    body,
+                                )
+                                .await
+                            {
                                 Ok(response) => {
                                     let (parts, body) = response.into_parts();
                                     let bytes = body.collect().await.unwrap().to_bytes();
@@ -175,15 +200,7 @@ where
                         }
                     }
                     Mode::Embed => {
-                        // Strip route prefix from path
-                        let stripped_path = if route_config.pattern.ends_with("/*") {
-                            let prefix = route_config.pattern.trim_end_matches("/*");
-                            path.strip_prefix(prefix)
-                                .unwrap_or(&path)
-                                .trim_start_matches('/')
-                        } else {
-                            path.trim_start_matches('/')
-                        };
+                        let stripped_path = strip_route_prefix(&route_config.pattern, &path);
 
                         // Serve from embedded assets only
                         match crate::services::embed_registry::serve_embedded_asset(

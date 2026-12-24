@@ -20,7 +20,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-heisenberg = "0.5"
+heisenberg = "0.6"
 axum = "0.7"
 tokio = { version = "1.35", features = ["full"] }
 rust-embed = "8.0"
@@ -77,11 +77,15 @@ cargo heisenberg run     # Start frontend + backend with split-pane TUI
 
 Add `--no-tui` to `cargo heisenberg run` for plain output (useful for copying error messages).
 
+Other flags are passed to Cargo, as in `cargo heisenberg run --release`. To pass arguments to your own program, put them after a second `--`: `cargo heisenberg run -- -- --port 8080`.
+
 ## Configuration
 
 ### When You Don't Need heisenberg.toml
 
 The plugin auto-detects your frontend if you have a single SPA in `./web` or `./frontend`. No config file needed.
+
+The dev server's port is read from your `package.json` scripts or `vite.config.js`. Only literal numbers are detected. If your config computes the port, set it with `dev_server`.
 
 ### When You Need heisenberg.toml
 
@@ -136,6 +140,10 @@ let config = Heisenberg::new()
 | `HEISENBERG_MODE=proxy cargo run` | Proxy | Force proxy mode |
 | `HEISENBERG_MODE=embed cargo run` | Embed | Force embed mode |
 
+Calling `.mode_override(mode)` on the built config takes precedence over `HEISENBERG_MODE`.
+
+With `HEISENBERG_MODE=proxy cargo run`, your program starts the dev servers itself and stops them when it exits normally or shuts down gracefully (see `heisenberg::shutdown_signal()`). It can't stop them if it is killed outright, such as by `kill -9`.
+
 ## Framework Support
 
 ### Axum (recommended)
@@ -154,6 +162,8 @@ let app = Router::new()
     .layer(HeisenbergLayer::new(config));
 ```
 
+Routes you define in Axum take precedence over the SPA's `/*`. Paths under `/api` are never sent to the SPA, so unknown API paths return a 404.
+
 ### Actix-web
 
 In actix, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
@@ -169,23 +179,23 @@ HttpServer::new(move || {
     App::new()
         .app_data(web::Data::new(config.clone()))
         .route("/api/hello", web::get().to(handler))
-        .default_service(web::to(heisenberg::adapters::actix::serve_spa))
+        .default_service(web::to(heisenberg::adapters::actix::spa_handler))
 })
 ```
 
 ### Rocket
 
-In actix, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
-You'll need to hard-refresh to see JS app changes.
+In rocket, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
+You'll need to hard-refresh to see JS app changes. Only GET requests are proxied.
 
 ```rust
-let spa = heisenberg::embed_spa!();
-let config = Heisenberg::new()
-    .route("/*", spa)
-    .build();
-
 #[launch]
 fn rocket() -> _ {
+    let spa = heisenberg::embed_spa!();
+    let config = Heisenberg::new()
+        .route("/*", spa)
+        .build();
+
     rocket::build()
         .manage(config)
         .mount("/api", routes![hello])

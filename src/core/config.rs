@@ -1,6 +1,7 @@
 //! Configuration types and builder API
 
-use crate::core::mode::Mode;
+use crate::core::mode::{detect_mode, Mode};
+use crate::utils::package_json::extract_port_from_script;
 #[cfg(feature = "logging")]
 use tracing::{debug, info};
 
@@ -21,7 +22,7 @@ pub struct Heisenberg {
 /// Global settings for Heisenberg
 #[derive(Debug, Clone)]
 pub struct GlobalSettings {
-    /// Health check interval for dev servers
+    /// Interval between health checks while waiting for a dev server to start
     pub health_check_interval: Duration,
     /// Proxy timeout for requests
     pub proxy_timeout: Duration,
@@ -32,7 +33,7 @@ pub struct GlobalSettings {
 impl Default for GlobalSettings {
     fn default() -> Self {
         Self {
-            health_check_interval: Duration::from_secs(5),
+            health_check_interval: Duration::from_millis(500),
             proxy_timeout: Duration::from_secs(30),
             process_startup_timeout: Duration::from_secs(30),
         }
@@ -250,23 +251,20 @@ impl Heisenberg {
     }
 
     fn discover_spa_config(embed_dir: &Path) -> (String, Vec<String>, PathBuf) {
-        // 1. Try to load from heisenberg.toml
-        if let Ok(config) = crate::config::HeisenbergConfig::from_file("heisenberg.toml") {
-            for spa_config in config.spas() {
-                if spa_config.output_dir == embed_dir {
-                    let dev_url = spa_config
-                        .dev_server
-                        .clone()
-                        .unwrap_or_else(|| "http://localhost:5173".to_string());
-                    let dev_cmd = spa_config
-                        .dev_command
-                        .clone()
-                        .map(|cmd| cmd.split_whitespace().map(String::from).collect())
-                        .unwrap_or_else(|| {
-                            vec!["npm".to_string(), "run".to_string(), "dev".to_string()]
-                        });
-                    return (dev_url, dev_cmd, spa_config.working_dir.clone());
+        // 1. Try to load from heisenberg.toml, inferring whatever it leaves out
+        let config_path = Path::new("heisenberg.toml");
+        if config_path.exists() {
+            match crate::config::HeisenbergConfig::from_file(config_path) {
+                Ok(config) => {
+                    if let Some(spa) = config
+                        .spas()
+                        .into_iter()
+                        .find(|spa| spa.output_dir == embed_dir)
+                    {
+                        return Self::resolve_spa_config(spa);
+                    }
                 }
+                Err(e) => eprintln!("⚠️  Ignoring heisenberg.toml: {}", e),
             }
         }
 
@@ -284,12 +282,37 @@ impl Heisenberg {
         )
     }
 
+    fn resolve_spa_config(
+        spa: &crate::config::toml_config::SpaConfig,
+    ) -> (String, Vec<String>, PathBuf) {
+        let inferred = crate::utils::infer_from_working_dir(&spa.working_dir).ok();
+
+        let dev_url = spa
+            .dev_server
+            .clone()
+            .or_else(|| {
+                let port = extract_port_from_script(spa.dev_command.as_deref()?)?;
+                Some(format!("http://localhost:{}", port))
+            })
+            .or_else(|| inferred.as_ref().map(|i| i.dev_url.clone()))
+            .unwrap_or_else(|| "http://localhost:5173".to_string());
+
+        let dev_command = spa
+            .dev_command
+            .as_ref()
+            .map(|cmd| cmd.split_whitespace().map(String::from).collect())
+            .or_else(|| inferred.map(|i| i.dev_command))
+            .unwrap_or_else(|| vec!["npm".to_string(), "run".to_string(), "dev".to_string()]);
+
+        (dev_url, dev_command, spa.working_dir.clone())
+    }
+
     /// Get the routes
     pub fn routes(&self) -> &[SpaRouteConfig] {
         &self.routes
     }
 
-    /// Set global health check interval
+    /// Set the interval between health checks while waiting for a dev server to start
     pub fn health_check_interval(mut self, interval: Duration) -> Self {
         self.global_settings.health_check_interval = interval;
         self
@@ -307,10 +330,15 @@ impl Heisenberg {
         self
     }
 
-    /// Override mode detection
+    /// Override mode detection. Takes precedence over `HEISENBERG_MODE`.
     pub fn mode_override(mut self, mode: Mode) -> Self {
         self.mode_override = Some(mode);
         self
+    }
+
+    /// Get the operating mode: the override if set, otherwise the detected mode
+    pub fn mode(&self) -> Mode {
+        self.mode_override.unwrap_or_else(detect_mode)
     }
 
     /// Get global settings

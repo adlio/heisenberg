@@ -3,10 +3,13 @@
 //! This module provides helper functions for integrating Heisenberg
 //! with Actix-web applications.
 
-use crate::core::config::Heisenberg;
-use crate::core::mode::{detect_mode, Mode};
-use actix_web::{HttpRequest, HttpResponse, Result as ActixResult};
+use crate::core::config::{Heisenberg, SpaRouteConfig};
+use crate::core::mode::Mode;
+use crate::core::router::{find_route, strip_route_prefix};
+use crate::services::proxy::ProxyService;
+use actix_web::{web, web::Bytes, HttpRequest, HttpResponse, Result as ActixResult};
 use http_body_util::BodyExt;
+use std::time::Duration;
 
 /// Serve SPA content through Actix-web
 ///
@@ -45,38 +48,57 @@ use http_body_util::BodyExt;
 ///     .await
 /// }
 /// ```
+///
+/// The request body isn't available here, so proxied requests are sent without
+/// one. Use [`spa_handler`] to forward bodies too.
 pub async fn serve_spa(req: &HttpRequest, config: &Heisenberg) -> ActixResult<HttpResponse> {
-    let path = req.path();
-    let mode = detect_mode();
-
-    // Find matching route configuration
-    let route_config = config
-        .routes
-        .iter()
-        .find(|route| path_matches(&route.pattern, path))
-        .ok_or_else(|| actix_web::error::ErrorNotFound("No matching SPA route found"))?;
-
-    match mode {
-        Mode::Proxy => proxy_request(req, route_config).await,
-        Mode::Embed => serve_embedded_asset(path, route_config).await,
-    }
+    serve_spa_with_body(req, Bytes::new(), config).await
 }
 
-/// Check if a path matches a route pattern
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if pattern == "/*" {
-        return true;
+/// Ready-made Actix handler that serves the SPA
+///
+/// Reads the configuration from `web::Data<Heisenberg>`.
+///
+/// ```rust,no_run
+/// use actix_web::{web, App};
+/// use heisenberg::{adapters::actix::spa_handler, Heisenberg};
+///
+/// let config = web::Data::new(Heisenberg::new());
+/// let app = App::new()
+///     .app_data(config)
+///     .default_service(web::to(spa_handler));
+/// ```
+pub async fn spa_handler(
+    req: HttpRequest,
+    body: Bytes,
+    config: web::Data<Heisenberg>,
+) -> ActixResult<HttpResponse> {
+    serve_spa_with_body(&req, body, &config).await
+}
+
+async fn serve_spa_with_body(
+    req: &HttpRequest,
+    body: Bytes,
+    config: &Heisenberg,
+) -> ActixResult<HttpResponse> {
+    let route_config = find_route(&config.routes, req.path())
+        .ok_or_else(|| actix_web::error::ErrorNotFound("No matching SPA route found"))?;
+
+    match config.mode() {
+        Mode::Proxy => {
+            let timeout = config.global_settings().proxy_timeout;
+            proxy_request(req, body, route_config, timeout).await
+        }
+        Mode::Embed => serve_embedded_asset(req.path(), route_config).await,
     }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return path.starts_with(prefix);
-    }
-    pattern == path
 }
 
 /// Proxy request to development server
 async fn proxy_request(
     req: &HttpRequest,
-    route_config: &crate::core::config::SpaRouteConfig,
+    body: Bytes,
+    route_config: &SpaRouteConfig,
+    timeout: Duration,
 ) -> ActixResult<HttpResponse> {
     println!(
         "→ {} {} → {}",
@@ -84,38 +106,45 @@ async fn proxy_request(
         req.path(),
         route_config.dev_proxy_url
     );
-    let client = reqwest::Client::new();
-    let target_url = format!("{}{}", route_config.dev_proxy_url, req.path());
 
-    let response = client
-        .get(&target_url)
-        .send()
+    // Actix uses an older version of the `http` crate, so convert its types
+    let method = hyper::Method::from_bytes(req.method().as_str().as_bytes())
+        .map_err(actix_web::error::ErrorBadRequest)?;
+    let mut headers = hyper::HeaderMap::new();
+    for (name, value) in req.headers() {
+        if let (Ok(name), Ok(value)) = (
+            hyper::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            hyper::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            headers.append(name, value);
+        }
+    }
+
+    let response = ProxyService::with_timeout(route_config.dev_proxy_url.clone(), timeout)
+        .forward(method, req.path(), req.uri().query(), &headers, body)
         .await
         .map_err(|e| actix_web::error::ErrorBadGateway(format!("Proxy error: {}", e)))?;
 
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response
-        .bytes()
+    to_actix_response(response).await
+}
+
+/// Convert a hyper response to an Actix response
+async fn to_actix_response(
+    response: hyper::Response<http_body_util::Full<Bytes>>,
+) -> ActixResult<HttpResponse> {
+    let (parts, body) = response.into_parts();
+    let body = body
+        .collect()
         .await
-        .map_err(|e| actix_web::error::ErrorBadGateway(format!("Proxy body error: {}", e)))?;
+        .map_err(actix_web::error::ErrorInternalServerError)?
+        .to_bytes();
 
     let mut actix_response = HttpResponse::build(
-        actix_web::http::StatusCode::from_u16(status.as_u16())
+        actix_web::http::StatusCode::from_u16(parts.status.as_u16())
             .unwrap_or(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR),
     );
-
-    // Copy relevant headers
-    for (name, value) in headers.iter() {
-        if let Ok(header_name) =
-            actix_web::http::header::HeaderName::from_bytes(name.as_str().as_bytes())
-        {
-            if let Ok(header_value) =
-                actix_web::http::header::HeaderValue::from_bytes(value.as_bytes())
-            {
-                actix_response.insert_header((header_name, header_value));
-            }
-        }
+    for (name, value) in &parts.headers {
+        actix_response.append_header((name.as_str(), value.as_bytes()));
     }
 
     Ok(actix_response.body(body))
@@ -124,46 +153,14 @@ async fn proxy_request(
 /// Serve embedded asset from embed registry
 async fn serve_embedded_asset(
     path: &str,
-    route_config: &crate::core::config::SpaRouteConfig,
+    route_config: &SpaRouteConfig,
 ) -> ActixResult<HttpResponse> {
-    let stripped_path = path.strip_prefix('/').unwrap_or(path);
-
     match crate::services::embed_registry::serve_embedded_asset(
         &route_config.embed_dir.to_string_lossy(),
-        stripped_path,
+        strip_route_prefix(&route_config.pattern, path),
         route_config.fallback_file.as_deref(),
     ) {
-        Ok(response) => {
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| {
-                    actix_web::error::ErrorInternalServerError(format!("Body error: {}", e))
-                })?
-                .to_bytes();
-
-            let mut actix_response = HttpResponse::build(
-                actix_web::http::StatusCode::from_u16(status.as_u16())
-                    .unwrap_or(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR),
-            );
-
-            for (name, value) in headers.iter() {
-                if let Ok(header_name) =
-                    actix_web::http::header::HeaderName::from_bytes(name.as_str().as_bytes())
-                {
-                    if let Ok(header_value) =
-                        actix_web::http::header::HeaderValue::from_bytes(value.as_bytes())
-                    {
-                        actix_response.insert_header((header_name, header_value));
-                    }
-                }
-            }
-
-            Ok(actix_response.body(body.to_vec()))
-        }
+        Ok(response) => to_actix_response(response).await,
         Err(_) => Err(actix_web::error::ErrorNotFound(
             "Asset not found (embed mode requires embed_spa! macro)",
         )),
