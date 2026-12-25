@@ -1,0 +1,27 @@
+# Temporary: verifies the branch on Windows and macOS, then gets removed
+name: OS check
+on:
+  push:
+    branches: [claude/funny-noether-s1n95z]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace --all-features --no-fail-fast
+      - name: End to end with Vite
+        if: always()
+        run: node .github/os-check.mjs
