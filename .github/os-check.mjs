@@ -8,7 +8,7 @@ import path from 'node:path';
 const win = process.platform === 'win32';
 const exe = win ? '.exe' : '';
 const repo = process.cwd().replaceAll('\\', '/');
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-'));
+const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-')));
 const write = (f, s) => { f = path.join(dir, f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); };
 write('Cargo.toml', `[package]\nname="e2e"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[dependencies]\nheisenberg={path="${repo}"}\nrust-embed="8"\naxum="0.7"\ntokio={version="1",features=["full"]}\n`);
 write('src/main.rs', `use axum::{routing::get,Router};use heisenberg::{Heisenberg,HeisenbergLayer};
