@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo heisenberg build --release` and `cargo heisenberg run --no-tui` no longer need an extra `--`.
 - The CLI reports a malformed `heisenberg.toml` instead of ignoring it.
 - `cargo heisenberg init` writes the output directory that exists instead of always `build`.
+- `cargo heisenberg` and self-managed dev servers work on Windows, where `npm` and `sh` couldn't be found.
 - The TUI no longer crashes in very small terminals.
 - WebSocket proxying negotiates subprotocols, which Vite's HMR client requires.
 - The Axum/Tower proxy forwards the request method and body instead of sending every request as an empty GET.

@@ -3,9 +3,9 @@
 use crate::core::config::GlobalSettings;
 use crate::error::HeisenbergError;
 use crate::services::health::HealthChecker;
-use crate::utils::{kill_process_tree, open_browser};
+use crate::utils::{command as create_command, kill_process_tree, open_browser};
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(feature = "logging")]
@@ -69,7 +69,7 @@ impl ProcessManager {
         println!("📦 Installing dependencies in {}...", working_dir.display());
         println!("   This may take a minute on first run...");
 
-        let output = Command::new("npm")
+        let output = create_command("npm")
             .arg("install")
             .current_dir(working_dir)
             .stdout(Stdio::inherit())
@@ -141,7 +141,7 @@ impl ProcessManager {
         // Check and install dependencies if needed
         Self::ensure_dependencies_installed(working_dir)?;
 
-        let mut cmd = Command::new(&command[0]);
+        let mut cmd = create_command(&command[0]);
         cmd.args(&command[1..])
             .current_dir(working_dir)
             .stdout(Stdio::inherit())

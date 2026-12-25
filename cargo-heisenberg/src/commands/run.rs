@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use heisenberg::config::SpaConfig;
-use heisenberg::utils::kill_process_tree;
+use heisenberg::utils::{kill_process_tree, shell_command};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
@@ -91,9 +91,7 @@ pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
             dev_cmd
         };
 
-        let frontend = Command::new("sh")
-            .arg("-c")
-            .arg(&full_cmd)
+        let frontend = shell_command(&full_cmd)
             .current_dir(&working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -384,6 +382,10 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
         // Handle input
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
+                // Windows also reports key releases
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('c') | KeyCode::Esc => break,
                     KeyCode::Up => {

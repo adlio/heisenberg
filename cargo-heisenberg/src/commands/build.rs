@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use heisenberg::config::SpaConfig;
+use heisenberg::utils::command;
 use std::path::Path;
 use std::process::Command;
 
@@ -51,7 +52,7 @@ fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
     let node_modules = working_dir.join("node_modules");
     if !node_modules.exists() {
         println!("📦 Installing dependencies...");
-        let install_status = Command::new("npm")
+        let install_status = command("npm")
             .arg("install")
             .current_dir(&working_dir)
             .status()
@@ -71,7 +72,7 @@ fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
     println!("🏗️  Building frontend: {}", build_cmd);
 
     let parts: Vec<&str> = build_cmd.split_whitespace().collect();
-    let status = Command::new(parts[0])
+    let status = command(parts[0])
         .args(&parts[1..])
         .current_dir(&working_dir)
         .status()
