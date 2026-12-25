@@ -1,0 +1,19 @@
+# Temporary: verifies the split-pane view on macOS, then gets removed
+name: TUI check
+on:
+  push:
+    branches: [claude/funny-noether-s1n95z]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: cargo install --git https://github.com/adlio/heisenberg --branch claude/funny-noether-s1n95z cargo-heisenberg
+      - run: python3 .github/tui-check.py
