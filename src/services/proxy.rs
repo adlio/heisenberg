@@ -1,12 +1,50 @@
 //! Proxy service for development mode
 
+use crate::core::config::GlobalSettings;
 use crate::error::HeisenbergError;
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::{Response, StatusCode};
+use hyper::header::{HeaderName, CONNECTION, CONTENT_LENGTH};
+use hyper::{HeaderMap, Method, Response, StatusCode};
+use std::time::Duration;
 use tokio_tungstenite::WebSocketStream;
 
 type Body = Full<Bytes>;
+
+/// Copy the headers that are meant for the final recipient
+///
+/// Drops hop-by-hop headers, which only describe a single connection, and
+/// `Content-Length`, which is recomputed from the buffered body.
+fn end_to_end_headers(headers: &HeaderMap) -> HeaderMap {
+    const HOP_BY_HOP: [&str; 9] = [
+        "connection",
+        "content-length",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+
+    // The Connection header can name additional hop-by-hop headers
+    let connection_headers: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .collect();
+
+    let mut result = HeaderMap::new();
+    for (name, value) in headers {
+        if !HOP_BY_HOP.contains(&name.as_str()) && !connection_headers.contains(name) {
+            result.append(name.clone(), value.clone());
+        }
+    }
+    result
+}
 
 /// Proxy service for forwarding requests to dev servers
 pub struct ProxyService {
@@ -15,61 +53,95 @@ pub struct ProxyService {
 }
 
 impl ProxyService {
-    /// Create a new proxy service
+    /// Create a new proxy service with the default timeout
     pub fn new(target_url: String) -> Self {
+        Self::with_timeout(target_url, GlobalSettings::default().proxy_timeout)
+    }
+
+    /// Create a new proxy service with a request timeout
+    pub fn with_timeout(target_url: String, timeout: Duration) -> Self {
         // Configure client for optimal connection pooling
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .timeout(timeout)
+            // Redirects (and any cookies they set) are for the browser to handle
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to create HTTP client");
 
         Self { target_url, client }
     }
 
-    /// Proxy a request to the target server
+    /// Proxy a GET request to the target server
     pub async fn proxy_request(
         &self,
         path: &str,
         query: Option<&str>,
         headers: &hyper::HeaderMap,
     ) -> Result<Response<Body>, HeisenbergError> {
-        let target_url = if let Some(q) = query {
-            format!("{}{}?{}", self.target_url, path, q)
-        } else {
-            format!("{}{}", self.target_url, path)
-        };
+        self.proxy_request_with_body(Method::GET, path, query, headers, Bytes::new())
+            .await
+    }
 
-        // Build request with forwarded headers
-        let mut req = self.client.get(&target_url);
-        for (name, value) in headers.iter() {
-            if let Ok(val) = value.to_str() {
-                req = req.header(name.as_str(), val);
-            }
-        }
-
-        match req.send().await {
-            Ok(response) => {
-                let status = response.status();
-                let resp_headers = response.headers().clone();
-                let body = response.bytes().await.unwrap_or_default();
-
-                let mut builder = Response::builder().status(status.as_u16());
-
-                // Forward response headers
-                for (name, value) in resp_headers.iter() {
-                    builder = builder.header(name.as_str(), value.as_bytes());
-                }
-
-                Ok(builder.body(Full::new(body)).unwrap())
-            }
+    /// Proxy a request with any method and body to the target server
+    ///
+    /// Returns an error page if the server can't be reached.
+    pub async fn proxy_request_with_body(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &hyper::HeaderMap,
+        body: Bytes,
+    ) -> Result<Response<Body>, HeisenbergError> {
+        match self.forward(method, path, query, headers, body).await {
+            Ok(response) => Ok(response),
             Err(e) => Ok(Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header("content-type", "text/html")
                 .body(Full::new(Bytes::from(self.create_error_page(&e))))
                 .unwrap()),
         }
+    }
+
+    /// Forward a request to the target server and read the whole response
+    pub(crate) async fn forward(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &hyper::HeaderMap,
+        body: Bytes,
+    ) -> Result<Response<Body>, reqwest::Error> {
+        let mut target_url = format!("{}{}", self.target_url.trim_end_matches('/'), path);
+        if let Some(q) = query {
+            target_url.push('?');
+            target_url.push_str(q);
+        }
+
+        let mut req = self
+            .client
+            .request(method.clone(), &target_url)
+            .headers(end_to_end_headers(headers));
+        if !body.is_empty() {
+            req = req.body(body);
+        }
+
+        let upstream = req.send().await?;
+        let status = upstream.status();
+        let mut headers = end_to_end_headers(upstream.headers());
+        // A HEAD response has no body to recompute the length from
+        if method == Method::HEAD {
+            if let Some(length) = upstream.headers().get(CONTENT_LENGTH) {
+                headers.insert(CONTENT_LENGTH, length.clone());
+            }
+        }
+
+        let mut response = Response::new(Full::new(upstream.bytes().await?));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        Ok(response)
     }
 
     /// Proxy a WebSocket upgrade request
@@ -82,8 +154,9 @@ impl ProxyService {
         B::Data: Send,
         B::Error: std::error::Error + Send + Sync,
     {
+        use hyper::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
         use hyper_util::rt::TokioIo;
-        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Role};
 
         // Extract target URL from request (needed for backend connection later)
         let path = req.uri().path().to_string();
@@ -107,13 +180,33 @@ impl ProxyService {
             })?
             .clone();
 
+        // We answer the client before contacting the backend, so settle on the
+        // client's preferred subprotocol and offer the backend only that one.
+        // Vite's HMR client requires this: it asks for "vite-hmr".
+        let subprotocol = req
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| HeaderValue::from_str(value.trim()).ok())
+            .filter(|value| !value.is_empty());
+
+        let mut backend_request = target
+            .into_client_request()
+            .map_err(|e| HeisenbergError::proxy(format!("Invalid WebSocket URL: {}", e), ""))?;
+        if let Some(subprotocol) = &subprotocol {
+            backend_request
+                .headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, subprotocol.clone());
+        }
+
         // Spawn upgrade task - connect to backend AFTER client upgrade succeeds
         // This prevents orphaned backend connections when clients disconnect mid-upgrade
         tokio::spawn(async move {
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
                     // Client upgrade succeeded - NOW connect to backend
-                    match tokio_tungstenite::connect_async(&target).await {
+                    match tokio_tungstenite::connect_async(backend_request).await {
                         Ok((backend_ws, _)) => {
                             let io = TokioIo::new(upgraded);
                             let client_ws =
@@ -141,13 +234,18 @@ impl ProxyService {
 
         // Build switching protocols response
         let accept = Self::compute_accept_key(key.as_bytes());
-        let response = Response::builder()
+        let mut response = Response::builder()
             .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
             .header("upgrade", "websocket")
             .header("connection", "Upgrade")
             .header("sec-websocket-accept", accept)
             .body(Full::new(Bytes::new()))
             .unwrap();
+        if let Some(subprotocol) = subprotocol {
+            response
+                .headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, subprotocol);
+        }
 
         Ok(response)
     }
@@ -235,7 +333,7 @@ impl ProxyService {
             <ul>
                 <li><strong>Check if the dev server is running:</strong> Look for a process on this port</li>
                 <li><strong>Port mismatch?</strong> If your vite.config.js uses a dynamic port (variables, expressions), 
-                    Heisenberg can only detect literal numbers. Use <code>.dev_server(\"http://localhost:PORT\")</code> to specify manually.</li>
+                    Heisenberg can only detect literal numbers. Use <code>.dev_server("http://localhost:PORT")</code> to specify manually.</li>
                 <li><strong>Start the dev server manually:</strong> Run <code>npm run dev</code> in your frontend directory</li>
                 <li><strong>Check for port conflicts:</strong> Another process might be using the port</li>
                 <li><strong>Wait a moment:</strong> The dev server might still be starting up</li>

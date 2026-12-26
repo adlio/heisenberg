@@ -35,6 +35,9 @@ pub fn embed_spa(input: TokenStream) -> TokenStream {
             ::heisenberg::paste::paste! {
                 #[derive(::heisenberg::rust_embed::RustEmbed)]
                 #[folder = #output_dir]
+                // Debug builds must compile before the frontend is first built.
+                // Release builds fail instead of silently embedding nothing.
+                #[cfg_attr(debug_assertions, allow_missing = true)]
                 struct [<__HeisenbergEmbeddedAssets_ #name_ident>];
 
                 #[::heisenberg::ctor::ctor]
@@ -54,26 +57,45 @@ pub fn embed_spa(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Name mode: look up output_dir from heisenberg.toml
+/// Look up output_dir from heisenberg.toml, or infer it if there is no config
 fn find_output_dir_from_config(spa_name: Option<&str>) -> String {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let config_path = PathBuf::from(&manifest_dir).join("heisenberg.toml");
 
     if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(config) = toml::from_str::<toml::Value>(&content) {
-                if let Some(output) = find_matching_spa(&config, spa_name) {
-                    return output;
-                }
+        let content = std::fs::read_to_string(&config_path)
+            .unwrap_or_else(|e| panic!("Failed to read heisenberg.toml: {}", e));
+        let config = toml::from_str::<toml::Value>(&content)
+            .unwrap_or_else(|e| panic!("Failed to parse heisenberg.toml: {}", e));
+        if let Some(output) = find_matching_spa(&config, spa_name) {
+            return output;
+        }
+    } else if spa_name.is_none() {
+        // Without a config, use the same default locations as cargo-heisenberg
+        for dir in ["./web", "./frontend"] {
+            if Path::new(&manifest_dir)
+                .join(dir)
+                .join("package.json")
+                .exists()
+            {
+                return infer_output_dir_from_path(dir);
             }
         }
+        panic!(
+            "embed_spa!() requires a matching entry in heisenberg.toml, \
+             or a frontend in ./web or ./frontend"
+        );
     }
 
-    // Fallback if config not found or SPA not in config
-    panic!(
-        "embed_spa!(\"{}\") requires a matching entry in heisenberg.toml",
-        spa_name.unwrap_or("default")
-    );
+    match spa_name {
+        Some(name) => {
+            panic!("embed_spa!(\"{name}\") requires a matching entry in heisenberg.toml")
+        }
+        None => panic!(
+            "embed_spa!() requires a matching entry in heisenberg.toml: a single [spa] table. \
+             With multiple [[spa]] entries, use embed_spa!(\"name\")"
+        ),
+    }
 }
 
 /// Path mode: infer output_dir by scanning the directory
@@ -98,8 +120,25 @@ fn find_output_subdir(working_dir: &Path) -> String {
             return output_name.to_string();
         }
     }
-    // Default to dist if nothing exists yet
-    "dist".to_string()
+    // Nothing has been built yet
+    default_output_subdir(working_dir).to_string()
+}
+
+/// Guess the output directory of a frontend that hasn't been built yet
+///
+/// Keep in sync with `default_output_subdir` in heisenberg's package_json module.
+fn default_output_subdir(working_dir: &Path) -> &'static str {
+    let package_json =
+        std::fs::read_to_string(working_dir.join("package.json")).unwrap_or_default();
+    let uses = |package: &str| package_json.contains(&format!("\"{}\"", package));
+
+    if uses("@sveltejs/kit") || uses("react-scripts") {
+        "build"
+    } else if uses("next") {
+        ".next"
+    } else {
+        "dist"
+    }
 }
 
 fn find_matching_spa(config: &toml::Value, spa_name: Option<&str>) -> Option<String> {
@@ -114,7 +153,15 @@ fn find_matching_spa(config: &toml::Value, spa_name: Option<&str>) -> Option<Str
             }
         }
         Some(name) => {
-            // Name provided - look for matching [[spa]] with name field
+            // Name provided - look for a [spa] or [[spa]] with that name
+            if let Some(spa) = config.get("spa").and_then(|v| v.as_table()) {
+                if spa.get("name").and_then(|v| v.as_str()) == Some(name) {
+                    return spa
+                        .get("output_dir")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+            }
             if let Some(spas) = config.get("spa").and_then(|v| v.as_array()) {
                 for spa in spas {
                     if let Some(spa_table) = spa.as_table() {
@@ -171,8 +218,14 @@ mod tests {
         fn single_spa_table() {
             let config: toml::Value = toml::from_str("[spa]\noutput_dir = \"./dist\"").unwrap();
             assert_eq!(find_matching_spa(&config, None), Some("./dist".to_string()));
-            // Single [spa] doesn't support name lookup
             assert_eq!(find_matching_spa(&config, Some("foo")), None);
+
+            let named: toml::Value =
+                toml::from_str("[spa]\nname = \"foo\"\noutput_dir = \"./dist\"").unwrap();
+            assert_eq!(
+                find_matching_spa(&named, Some("foo")),
+                Some("./dist".to_string())
+            );
         }
 
         #[test]
@@ -286,6 +339,38 @@ mod tests {
 
             let _guard = EnvGuard::new("CARGO_MANIFEST_DIR", temp_dir.path().to_str().unwrap());
             assert_eq!(find_output_dir_from_config(None), "./my-app/dist");
+        }
+
+        #[test]
+        fn infers_default_frontend_without_config() {
+            let _lock = acquire_lock();
+            let temp_dir = TempDir::new().unwrap();
+            let frontend = temp_dir.path().join("frontend");
+            fs::create_dir(&frontend).unwrap();
+            fs::write(frontend.join("package.json"), "{}").unwrap();
+            let _guard = EnvGuard::new("CARGO_MANIFEST_DIR", temp_dir.path().to_str().unwrap());
+
+            // Not built yet
+            assert_eq!(find_output_dir_from_config(None), "./frontend/dist");
+            fs::write(
+                frontend.join("package.json"),
+                r#"{"devDependencies":{"@sveltejs/kit":"2"}}"#,
+            )
+            .unwrap();
+            assert_eq!(find_output_dir_from_config(None), "./frontend/build");
+
+            fs::create_dir(frontend.join("dist")).unwrap();
+            assert_eq!(find_output_dir_from_config(None), "./frontend/dist");
+        }
+
+        #[test]
+        #[should_panic(expected = "Failed to parse heisenberg.toml")]
+        fn panics_when_config_is_malformed() {
+            let _lock = acquire_lock();
+            let temp_dir = TempDir::new().unwrap();
+            fs::write(temp_dir.path().join("heisenberg.toml"), "[spa").unwrap();
+            let _guard = EnvGuard::new("CARGO_MANIFEST_DIR", temp_dir.path().to_str().unwrap());
+            find_output_dir_from_config(None);
         }
 
         #[test]

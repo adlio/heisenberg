@@ -3,8 +3,9 @@
 //! This module provides helper functions for integrating Heisenberg
 //! with Rocket applications.
 
-use crate::core::config::Heisenberg;
-use crate::core::mode::{detect_mode, Mode};
+use crate::core::config::{Heisenberg, SpaRouteConfig};
+use crate::core::mode::Mode;
+use crate::core::router::{find_route, strip_route_prefix};
 use http_body_util::BodyExt;
 use rocket::response::{Responder, Response};
 use rocket::{
@@ -13,7 +14,7 @@ use rocket::{
     routes, Route, State,
 };
 use std::io::Cursor;
-use std::path::Path;
+use std::time::Duration;
 
 /// Serve SPA content through Rocket with full URI support
 ///
@@ -60,23 +61,18 @@ pub async fn serve_spa(
     uri: &str,
     config: &Heisenberg,
 ) -> Result<RocketResponse, rocket::http::Status> {
-    let mode = detect_mode();
+    // Accept paths with or without a leading slash
+    let uri = format!("/{}", uri.trim_start_matches('/'));
+    let path = uri.split('?').next().unwrap_or(&uri);
 
-    println!("🔍 Rocket: uri={}, mode={:?}", uri, mode);
+    let route_config = find_route(&config.routes, path).ok_or(rocket::http::Status::NotFound)?;
 
-    // Extract path without query for route matching
-    let path_only = uri.split('?').next().unwrap_or(uri);
-
-    // Find matching route configuration
-    let route_config = config
-        .routes
-        .iter()
-        .find(|route| path_matches(&route.pattern, path_only))
-        .ok_or(rocket::http::Status::NotFound)?;
-
-    match mode {
-        Mode::Proxy => proxy_request_uri(uri, route_config).await,
-        Mode::Embed => serve_embedded_asset(Path::new(path_only), route_config).await,
+    match config.mode() {
+        Mode::Proxy => {
+            let timeout = config.global_settings().proxy_timeout;
+            proxy_request_uri(&uri, route_config, timeout).await
+        }
+        Mode::Embed => serve_embedded_asset(path, route_config).await,
     }
 }
 
@@ -91,21 +87,11 @@ impl<'r> Responder<'r, 'static> for RocketResponse {
     }
 }
 
-/// Check if a path matches a route pattern
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if pattern == "/*" {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return path.starts_with(prefix);
-    }
-    pattern == path
-}
-
 /// Proxy request with full URI (including query parameters)
 async fn proxy_request_uri(
     uri: &str,
-    route_config: &crate::core::config::SpaRouteConfig,
+    route_config: &SpaRouteConfig,
+    timeout: Duration,
 ) -> Result<RocketResponse, rocket::http::Status> {
     let client = reqwest::Client::new();
     let target_url = format!(
@@ -118,6 +104,7 @@ async fn proxy_request_uri(
 
     let response = client
         .get(&target_url)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|_| rocket::http::Status::BadGateway)?;
@@ -159,11 +146,10 @@ async fn proxy_request_uri(
 
 /// Serve embedded asset from embed registry
 async fn serve_embedded_asset(
-    path: &Path,
-    route_config: &crate::core::config::SpaRouteConfig,
+    path: &str,
+    route_config: &SpaRouteConfig,
 ) -> Result<RocketResponse, rocket::http::Status> {
-    let path_str = path.to_string_lossy();
-    let stripped_path = path_str.trim_start_matches('/');
+    let stripped_path = strip_route_prefix(&route_config.pattern, path);
 
     match crate::services::embed_registry::serve_embedded_asset(
         &route_config.embed_dir.to_string_lossy(),
@@ -222,8 +208,11 @@ impl<'r> FromRequest<'r> for FullUri {
 
 /// Pre-built route handler for SPA root (/)
 #[get("/", rank = 1)]
-pub async fn spa_root(config: &State<Heisenberg>) -> Result<RocketResponse, rocket::http::Status> {
-    serve_spa("index.html", config).await
+pub async fn spa_root(
+    uri: FullUri,
+    config: &State<Heisenberg>,
+) -> Result<RocketResponse, rocket::http::Status> {
+    serve_spa(&uri.0, config).await
 }
 
 /// Pre-built route handler for SPA catchall (/<_..>)

@@ -3,6 +3,8 @@ use heisenberg::config::{HeisenbergConfig, SpaConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::infer;
+
 /// Run the init command in the current directory.
 pub fn run() -> Result<()> {
     run_in_dir(Path::new("."))
@@ -34,38 +36,31 @@ pub fn run_in_dir(base_dir: &Path) -> Result<()> {
 ///
 /// Checks common frontend directory patterns and returns the first match.
 pub fn infer_spa_config_in_dir(base_dir: &Path) -> Result<SpaConfig> {
-    // Check common frontend directories
-    let patterns = [
-        ("web", "web/build"),
-        ("web", "web/dist"),
-        ("frontend", "frontend/build"),
-        ("frontend", "frontend/dist"),
-        (".", "dist"),
-        (".", "build"),
-    ];
-
-    for (working_dir, output_dir) in patterns {
-        let working_path = base_dir.join(working_dir);
-        let package_json = working_path.join("package.json");
-
-        if package_json.exists() {
-            // Return relative paths for config file (relative to base_dir)
-            let rel_working = if working_dir == "." {
-                PathBuf::from(".")
-            } else {
-                PathBuf::from(format!("./{}", working_dir))
-            };
-            let rel_output = PathBuf::from(format!("./{}", output_dir));
-
-            return Ok(SpaConfig {
-                name: None,
-                working_dir: rel_working,
-                output_dir: rel_output,
-                dev_command: None,
-                build_command: None,
-                dev_server: None,
-            });
+    for dir in ["web", "frontend", "."] {
+        let abs_working_dir = base_dir.join(dir);
+        if !abs_working_dir.join("package.json").exists() {
+            continue;
         }
+
+        // Config paths are relative to base_dir
+        let output_dir = infer::find_output_dir(&abs_working_dir);
+        let output_subdir = output_dir
+            .strip_prefix(&abs_working_dir)
+            .unwrap_or(&output_dir);
+        let working_dir = if dir == "." {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from(format!("./{}", dir))
+        };
+
+        return Ok(SpaConfig {
+            name: None,
+            output_dir: working_dir.join(output_subdir),
+            working_dir,
+            dev_command: None,
+            build_command: None,
+            dev_server: None,
+        });
     }
 
     anyhow::bail!("Could not find package.json. Please create heisenberg.toml manually.");
@@ -84,6 +79,20 @@ mod tests {
 
         let config = infer_spa_config_in_dir(temp.path()).unwrap();
         assert_eq!(config.working_dir, PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_infer_uses_existing_output_dir() {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir_all(temp.path().join("web/dist")).unwrap();
+        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
+
+        let config = infer_spa_config_in_dir(temp.path()).unwrap();
+        assert_eq!(config.output_dir, PathBuf::from("./web/dist"));
+
+        fs::create_dir(temp.path().join("web/build")).unwrap();
+        let config = infer_spa_config_in_dir(temp.path()).unwrap();
+        assert_eq!(config.output_dir, PathBuf::from("./web/build"));
     }
 
     #[test]

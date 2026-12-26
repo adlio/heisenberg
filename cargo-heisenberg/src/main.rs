@@ -22,16 +22,20 @@ enum Commands {
     Init,
     /// Build frontend assets then run cargo build
     Build {
-        /// Additional arguments to pass to cargo build
-        #[arg(last = true)]
+        /// Arguments to pass to cargo build, such as --release
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cargo_args: Vec<String>,
     },
     /// Start frontend dev server and run cargo run with TUI
     ///
     /// Use --no-tui to output logs directly (useful for copying errors)
     Run {
-        /// Additional arguments to pass to cargo run
-        #[arg(last = true)]
+        /// Print plain logs instead of the split-pane TUI
+        #[arg(long)]
+        no_tui: bool,
+        /// Arguments to pass to cargo run, such as --release.
+        /// Put arguments for your own program after a `--` that follows them
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cargo_args: Vec<String>,
     },
 }
@@ -42,6 +46,14 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Init => commands::init::run(),
         Commands::Build { cargo_args } => commands::build::run(cargo_args),
-        Commands::Run { cargo_args } => commands::run::run(cargo_args),
+        Commands::Run {
+            no_tui,
+            mut cargo_args,
+        } => {
+            if no_tui {
+                cargo_args.insert(0, "--no-tui".to_string());
+            }
+            commands::run::run(cargo_args)
+        }
     }
 }

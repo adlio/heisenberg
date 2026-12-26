@@ -6,14 +6,11 @@ use crate::error::HeisenbergError;
 #[cfg(feature = "logging")]
 use tracing::{debug, info, warn};
 
-use std::collections::HashMap;
-
 /// Router for matching requests to SPA routes
 #[derive(Debug, Clone)]
 pub struct Router {
     routes: Vec<RouteEntry>,
     mode: Mode,
-    pattern_cache: HashMap<String, usize>, // Cache for pattern matching
 }
 
 /// Internal route entry with compiled matcher
@@ -92,21 +89,13 @@ impl Router {
         Ok(Self {
             routes: route_entries,
             mode,
-            pattern_cache: HashMap::new(),
         })
     }
 
     /// Match a request path to a route
-    pub fn match_route(&mut self, path: &str) -> Option<&SpaRouteConfig> {
-        // Check cache first
-        if let Some(&route_index) = self.pattern_cache.get(path) {
-            #[cfg(feature = "logging")]
-            debug!(path = %path, route_index, "Route match found in cache");
-            return self.routes.get(route_index).map(|entry| &entry.config);
-        }
-
-        // Find matching route
-        for (index, entry) in self.routes.iter().enumerate() {
+    pub fn match_route(&self, path: &str) -> Option<&SpaRouteConfig> {
+        // Routes are sorted by specificity, so the first match is the best one
+        for entry in &self.routes {
             if entry.matcher.matches(path) {
                 #[cfg(feature = "logging")]
                 debug!(
@@ -115,8 +104,6 @@ impl Router {
                     mode = ?self.mode,
                     "Route matched"
                 );
-                // Cache the result
-                self.pattern_cache.insert(path.to_string(), index);
                 return Some(&entry.config);
             }
         }
@@ -132,7 +119,7 @@ impl Router {
     }
 
     /// Determine which handler should handle a request path
-    pub fn route_handler(&mut self, path: &str) -> Option<RouteHandler> {
+    pub fn route_handler(&self, path: &str) -> Option<RouteHandler> {
         let mode = self.mode;
         if let Some(route_config) = self.match_route(path) {
             match mode {
@@ -213,22 +200,48 @@ impl Router {
         } else if let Some(prefix) = pattern.strip_suffix("/*") {
             // Prefix routes: longer prefix = higher priority
             // Use prefix.len() directly
-            1000 - prefix.len()
+            1000_usize.saturating_sub(prefix.len()).max(1)
         } else {
             // Exact matches have highest priority
             0
         }
     }
 }
+
+/// Find the most specific route matching a path, regardless of declaration order
+#[cfg(any(feature = "actix", feature = "rocket"))]
+pub(crate) fn find_route<'a>(
+    routes: &'a [SpaRouteConfig],
+    path: &str,
+) -> Option<&'a SpaRouteConfig> {
+    routes
+        .iter()
+        .filter(|route| {
+            Router::compile_pattern(&route.pattern).is_ok_and(|matcher| matcher.matches(path))
+        })
+        .min_by_key(|route| Router::route_priority(&route.pattern))
+}
+
+/// Convert a request path to an asset path by removing the route's prefix
+///
+/// `/admin/app.js` on the route `/admin/*` becomes `app.js`.
+#[cfg(any(feature = "axum", feature = "actix", feature = "rocket"))]
+pub(crate) fn strip_route_prefix<'a>(pattern: &str, path: &'a str) -> &'a str {
+    pattern
+        .strip_suffix("/*")
+        .and_then(|prefix| path.strip_prefix(prefix))
+        .unwrap_or(path)
+        .trim_start_matches('/')
+}
+
 impl PathMatcher {
     /// Check if this matcher matches the given path
     fn matches(&self, path: &str) -> bool {
         match self {
             PathMatcher::Exact(exact) => path == exact,
-            PathMatcher::Prefix(prefix) => {
-                path.starts_with(prefix)
-                    && (path.len() == prefix.len() || path.chars().nth(prefix.len()) == Some('/'))
-            }
+            PathMatcher::Prefix(prefix) => path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
             PathMatcher::CatchAll => true,
         }
     }

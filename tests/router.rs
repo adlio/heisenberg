@@ -32,7 +32,7 @@ fn test_exact_route_matching() {
         create_test_route("/app", "./app/dist"),
     ];
 
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
+    let router = Router::new(routes, Mode::Proxy).unwrap();
 
     assert!(router.match_route("/admin").is_some());
     assert!(router.match_route("/app").is_some());
@@ -46,7 +46,7 @@ fn test_prefix_route_matching() {
         create_test_route("/api/*", "./api/dist"),
     ];
 
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
+    let router = Router::new(routes, Mode::Proxy).unwrap();
 
     assert!(router.match_route("/admin").is_some());
     assert!(router.match_route("/admin/").is_some());
@@ -59,7 +59,7 @@ fn test_prefix_route_matching() {
 fn test_catch_all_route() {
     let routes = vec![create_test_route("/*", "./dist")];
 
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
+    let router = Router::new(routes, Mode::Proxy).unwrap();
 
     assert!(router.match_route("/").is_some());
     assert!(router.match_route("/anything").is_some());
@@ -74,7 +74,7 @@ fn test_route_priority() {
         create_test_route("/admin/users", "./users"), // Exact (highest priority)
     ];
 
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
+    let router = Router::new(routes, Mode::Proxy).unwrap();
 
     // Exact match should win over prefix and catch-all
     let matched = router.match_route("/admin/users").unwrap();
@@ -87,19 +87,6 @@ fn test_route_priority() {
     // Catch-all should match everything else
     let matched = router.match_route("/other").unwrap();
     assert_eq!(matched.embed_dir, PathBuf::from("./dist"));
-}
-
-#[test]
-fn test_route_caching() {
-    let routes = vec![create_test_route("/admin/*", "./admin")];
-
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
-
-    // First match should populate cache
-    assert!(router.match_route("/admin/users").is_some());
-
-    // Second match should use cache (we can't directly test this, but it should work)
-    assert!(router.match_route("/admin/users").is_some());
 }
 
 #[test]
@@ -122,7 +109,7 @@ fn test_invalid_patterns() {
 fn test_route_handler_development_mode() {
     let routes = vec![create_test_route("/admin/*", "./admin/dist")];
 
-    let mut router = Router::new(routes, Mode::Proxy).unwrap();
+    let router = Router::new(routes, Mode::Proxy).unwrap();
 
     let handler = router.route_handler("/admin/users").unwrap();
     match handler {
@@ -138,7 +125,7 @@ fn test_route_handler_development_mode() {
 fn test_route_handler_embed_mode() {
     let routes = vec![create_test_route("/admin/*", "./admin/dist")];
 
-    let mut router = Router::new(routes, Mode::Embed).unwrap();
+    let router = Router::new(routes, Mode::Embed).unwrap();
 
     let handler = router.route_handler("/admin/users").unwrap();
     match handler {

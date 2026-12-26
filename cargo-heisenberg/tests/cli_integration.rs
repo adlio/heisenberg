@@ -134,3 +134,39 @@ fn test_unknown_subcommand() {
         .failure()
         .stderr(predicate::str::contains("error"));
 }
+
+/// Flags for cargo work without a separating `--`, as the README shows.
+#[test]
+fn test_cargo_flags_are_accepted() {
+    for args in [
+        &["build", "--release"][..],
+        &["build", "--", "--release"],
+        &["run", "--no-tui"],
+        &["run", "--no-tui", "--release"],
+        &["run", "--release", "--no-tui"],
+        &["run", "--", "--no-tui"],
+    ] {
+        // An empty directory fails after argument parsing, without starting anything
+        let temp_dir = TempDir::new().unwrap();
+        cargo_heisenberg()
+            .arg("heisenberg")
+            .args(args)
+            .current_dir(temp_dir.path())
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("No frontend found"));
+    }
+}
+
+#[test]
+fn test_malformed_config_is_reported() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::write(temp_dir.path().join("heisenberg.toml"), "[spa").unwrap();
+
+    cargo_heisenberg()
+        .args(["heisenberg", "build"])
+        .current_dir(temp_dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Failed to parse config"));
+}

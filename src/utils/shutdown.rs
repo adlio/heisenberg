@@ -1,8 +1,9 @@
 use tokio::signal;
 
-/// Wait for Ctrl+C signal
+/// Wait for Ctrl+C or, on Unix, SIGTERM
 ///
-/// Use with axum::serve for graceful shutdown that cleans up dev servers
+/// Use with axum::serve for graceful shutdown that cleans up dev servers.
+/// Cleanup can't happen if the process is killed outright, such as by `kill -9`.
 ///
 /// # Examples
 ///

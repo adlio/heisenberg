@@ -1,11 +1,11 @@
 //! Registry for embedded assets
 
 use crate::error::HeisenbergError;
+use crate::utils::mime::detect_mime_type;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 type Body = Full<Bytes>;
@@ -31,12 +31,24 @@ pub fn get_embedded_asset(spa_path: &str, file_path: &str) -> Option<Vec<u8>> {
 }
 
 /// Serve embedded asset with proper MIME type
+///
+/// `file_path` is a URL path, so percent-encoded characters are decoded.
 pub fn serve_embedded_asset(
     spa_path: &str,
     file_path: &str,
     fallback: Option<&str>,
 ) -> Result<Response<Body>, HeisenbergError> {
-    let clean_path = file_path.trim_start_matches('/');
+    let decoded_path = percent_encoding::percent_decode_str(file_path).decode_utf8_lossy();
+    let clean_path = decoded_path.trim_start_matches('/');
+
+    // In debug builds assets are read from disk, so never let a path climb out
+    if clean_path.split(['/', '\\']).any(|part| part == "..") {
+        return Err(HeisenbergError::file_not_found(
+            file_path,
+            "Path traversal attempt blocked",
+        ));
+    }
+
     let path_to_serve = if clean_path.is_empty() {
         "index.html"
     } else {
@@ -68,30 +80,6 @@ pub fn serve_embedded_asset(
         file_path,
         "Embedded asset not found",
     ))
-}
-
-fn detect_mime_type(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
-
-    match ext.as_str() {
-        "html" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "json" => "application/json",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "ico" => "image/x-icon",
-        _ => "application/octet-stream",
-    }
 }
 
 #[cfg(test)]
@@ -128,6 +116,9 @@ mod tests {
             ("font.woff", "font/woff"),
             ("font.woff2", "font/woff2"),
             ("font.ttf", "font/ttf"),
+            ("module.wasm", "application/wasm"),
+            ("robots.txt", "text/plain; charset=utf-8"),
+            ("photo.webp", "image/webp"),
             // Unknown/fallback
             ("file.xyz", "application/octet-stream"),
             ("noextension", "application/octet-stream"),

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode};
-use heisenberg::config::{HeisenbergConfig, SpaConfig};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use heisenberg::config::SpaConfig;
+use heisenberg::utils::{kill_process_tree, shell_command};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
@@ -35,10 +36,19 @@ pub struct RunArgs {
 impl RunArgs {
     /// Parse cargo arguments, extracting --no-tui flag.
     pub fn parse(cargo_args: Vec<String>) -> Self {
-        let no_tui = cargo_args.iter().any(|arg| arg == "--no-tui");
+        // Arguments after `--` belong to the user's program
+        let own_args = cargo_args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(cargo_args.len());
+        let is_flag = |(i, arg): (usize, &String)| i < own_args && arg == "--no-tui";
+
+        let no_tui = cargo_args.iter().enumerate().any(is_flag);
         let cargo_args: Vec<String> = cargo_args
-            .into_iter()
-            .filter(|arg| arg != "--no-tui")
+            .iter()
+            .enumerate()
+            .filter(|&item| !is_flag(item))
+            .map(|(_, arg)| arg.clone())
             .collect();
 
         Self { no_tui, cargo_args }
@@ -53,18 +63,11 @@ pub fn run(cargo_args: Vec<String>) -> Result<()> {
 /// Run the dev server command in the specified directory.
 pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
     let args = RunArgs::parse(cargo_args);
-    let config_path = base_dir.join("heisenberg.toml");
 
-    // Try to load config, or use smart defaults
-    let spas = if let Ok(config) = HeisenbergConfig::from_file(&config_path) {
-        let spa_configs = config.spas();
-        if spa_configs.is_empty() {
-            anyhow::bail!("No SPA configurations found in heisenberg.toml");
-        }
-        spa_configs.into_iter().cloned().collect::<Vec<_>>()
-    } else {
-        // Smart defaults: infer from project structure
-        vec![infer_spa_config(base_dir)?]
+    // Load the config, or infer it from the project structure
+    let spas = match infer::load_config(base_dir)? {
+        Some(spas) => spas,
+        None => vec![infer_spa_config(base_dir)?],
     };
 
     // Start all frontend dev servers
@@ -73,7 +76,11 @@ pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
         let working_dir = base_dir.join(&spa.working_dir);
         let node_modules = working_dir.join("node_modules");
         let package_json = working_dir.join("package.json");
-        let dev_cmd = spa.dev_command.as_deref().unwrap_or("npm run dev");
+        let dev_cmd = spa.dev_command.clone().unwrap_or_else(|| {
+            heisenberg::utils::infer_from_working_dir(&working_dir)
+                .map(|inferred| inferred.dev_command.join(" "))
+                .unwrap_or_else(|_| "npm run dev".to_string())
+        });
 
         // Check if npm install is needed
         let needs_install = check_needs_install(&node_modules, &package_json);
@@ -81,12 +88,10 @@ pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
         let full_cmd = if needs_install {
             format!("npm install && {}", dev_cmd)
         } else {
-            dev_cmd.to_string()
+            dev_cmd
         };
 
-        let frontend = Command::new("sh")
-            .arg("-c")
-            .arg(&full_cmd)
+        let frontend = shell_command(&full_cmd)
             .current_dir(&working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -207,9 +212,9 @@ fn run_plain(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> 
 
     // Cleanup
     for (_, mut child, _) in frontends {
-        let _ = child.kill();
+        kill_process_tree(&mut child);
     }
-    let _ = backend.kill();
+    kill_process_tree(&mut backend);
 
     Ok(())
 }
@@ -314,7 +319,7 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
                 let fe_text: Vec<Line> = logs
                     .iter()
                     .rev()
-                    .take(chunks[idx].height as usize - 2)
+                    .take((chunks[idx].height as usize).saturating_sub(2))
                     .rev()
                     .map(|l| Line::from(Span::raw(l.clone())))
                     .collect();
@@ -329,7 +334,7 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
             }
 
             // Render backend pane with scrolling
-            let visible_height = chunks[num_frontends].height as usize - 2;
+            let visible_height = (chunks[num_frontends].height as usize).saturating_sub(2);
             let total_lines = backend_logs.len();
             let start_idx = if total_lines > visible_height {
                 total_lines.saturating_sub(visible_height + scroll_offset)
@@ -377,6 +382,10 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
         // Handle input
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
+                // Windows also reports key releases
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('c') | KeyCode::Esc => break,
                     KeyCode::Up => {
@@ -427,9 +436,9 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
 
     // Cleanup
     for (_, mut child, _) in frontends {
-        let _ = child.kill();
+        kill_process_tree(&mut child);
     }
-    let _ = backend.kill();
+    kill_process_tree(&mut backend);
 
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(

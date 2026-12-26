@@ -1,10 +1,11 @@
 //! Frontend process management
 
+use crate::core::config::GlobalSettings;
 use crate::error::HeisenbergError;
 use crate::services::health::HealthChecker;
-use crate::utils::open_browser;
+use crate::utils::{command as create_command, kill_process_tree, open_browser};
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(feature = "logging")]
@@ -13,6 +14,8 @@ use tracing::{info, warn};
 /// Process manager for frontend dev servers
 pub struct ProcessManager {
     processes: Arc<Mutex<HashMap<String, ProcessHandle>>>,
+    startup_timeout: Duration,
+    health_check_interval: Duration,
 }
 
 /// Handle for a managed process
@@ -24,9 +27,22 @@ struct ProcessHandle {
 impl ProcessManager {
     /// Create a new process manager
     pub fn new() -> Self {
+        Self::with_settings(&GlobalSettings::default())
+    }
+
+    /// Create a process manager using the configured startup timeout and check interval
+    pub fn with_settings(settings: &GlobalSettings) -> Self {
         Self {
             processes: Arc::new(Mutex::new(HashMap::new())),
+            startup_timeout: settings.process_startup_timeout,
+            health_check_interval: settings.health_check_interval,
         }
+    }
+
+    /// Check if a process was started for this ID, even if it has since exited
+    #[cfg(feature = "axum")]
+    pub(crate) fn has_started(&self, route_id: &str) -> bool {
+        self.processes.lock().unwrap().contains_key(route_id)
     }
 
     /// Ensure dependencies are installed (checks for node_modules)
@@ -53,7 +69,7 @@ impl ProcessManager {
         println!("📦 Installing dependencies in {}...", working_dir.display());
         println!("   This may take a minute on first run...");
 
-        let output = Command::new("npm")
+        let output = create_command("npm")
             .arg("install")
             .current_dir(working_dir)
             .stdout(Stdio::inherit())
@@ -125,7 +141,7 @@ impl ProcessManager {
         // Check and install dependencies if needed
         Self::ensure_dependencies_installed(working_dir)?;
 
-        let mut cmd = Command::new(&command[0]);
+        let mut cmd = create_command(&command[0]);
         cmd.args(&command[1..])
             .current_dir(working_dir)
             .stdout(Stdio::inherit())
@@ -149,9 +165,10 @@ impl ProcessManager {
             .insert(route_id.to_string(), handle);
 
         // Wait for the dev server to become healthy
-        let health_checker = HealthChecker::new(dev_server_url.to_string());
+        let health_checker = HealthChecker::new(dev_server_url.to_string())
+            .with_poll_interval(self.health_check_interval);
         health_checker
-            .wait_for_healthy(Duration::from_secs(30))
+            .wait_for_healthy(self.startup_timeout)
             .await?;
 
         #[cfg(feature = "logging")]
@@ -206,8 +223,7 @@ impl ProcessManager {
         let mut processes = self.processes.lock().unwrap();
 
         if let Some(mut handle) = processes.remove(route_id) {
-            let _ = handle.child.kill();
-            let _ = handle.child.wait();
+            kill_process_tree(&mut handle.child);
         }
 
         Ok(())
@@ -218,8 +234,7 @@ impl ProcessManager {
         let mut processes = self.processes.lock().unwrap();
 
         for (_, mut handle) in processes.drain() {
-            let _ = handle.child.kill();
-            let _ = handle.child.wait();
+            kill_process_tree(&mut handle.child);
         }
 
         Ok(())

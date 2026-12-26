@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// Handle to an embedded SPA's assets and configuration
 ///
-/// Created by the `embed_spa!` macro. Pass this to `Heisenberg::spa()` to configure routing.
+/// Created by the `embed_spa!` macro. Pass this to `Heisenberg::route()` to configure routing.
 #[derive(Debug, Clone)]
 pub struct EmbeddedSpa {
     /// Path to the SPA directory (contains package.json and build output)
