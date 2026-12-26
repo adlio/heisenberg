@@ -25,7 +25,7 @@ jobs:
       - name: Extract changelog
         id: changelog
         run: |
-          awk '/^## \[${{ steps.version.outputs.version }}\]/{found=1; next} /^## \[/{if(found) exit} found{print}' CHANGELOG.md > notes.md
+          awk '/^## \[${{ steps.version.outputs.version }}\]/{found=1; next} /^## \[/{if(found) exit} found{print}' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
 
       - name: Create or update GitHub Release
         run: |
@@ -33,11 +33,11 @@ jobs:
             echo "Release $GITHUB_REF_NAME already exists, updating..."
             gh release edit "$GITHUB_REF_NAME" \
               --title "$GITHUB_REF_NAME" \
-              --notes-file notes.md
+              --notes-file "$RUNNER_TEMP/notes.md"
           else
             gh release create "$GITHUB_REF_NAME" \
               --title "$GITHUB_REF_NAME" \
-              --notes-file notes.md
+              --notes-file "$RUNNER_TEMP/notes.md"
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
