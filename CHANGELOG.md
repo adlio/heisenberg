@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The HTTP proxy now streams responses (Axum and Actix) and request uploads (Axum) instead of buffering whole bodies, allowing Server-Sent Events and large transfers to work.
+- The HTTP proxy now streams responses (Axum, Actix, and Rocket) and request uploads (Axum and Rocket) instead of buffering whole bodies, allowing Server-Sent Events and large transfers to work.
+- The Rocket adapter now proxies all HTTP methods, request bodies, request/response headers (including multiple `Set-Cookie` headers), and redirects without following them, using a pooled HTTP client.
 - `proxy_timeout` now bounds connecting and receiving response headers on streamed requests rather than cutting off open streams after 30s.
 - Forwarded proxy requests drop the client `Host` header so upstream dev servers (such as Vite 6's `allowedHosts` check) receive their own host.
 - The Actix adapter reuses a pooled HTTP client per target URL instead of creating one on every request.

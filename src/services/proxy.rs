@@ -6,12 +6,12 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, CONNECTION, CONTENT_LENGTH, HOST};
 use hyper::{HeaderMap, Method, Response, StatusCode};
-#[cfg(feature = "actix")]
+#[cfg(any(feature = "actix", feature = "rocket"))]
 use once_cell::sync::Lazy;
-#[cfg(feature = "actix")]
+#[cfg(any(feature = "actix", feature = "rocket"))]
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(feature = "actix")]
+#[cfg(any(feature = "actix", feature = "rocket"))]
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_tungstenite::WebSocketStream;
@@ -82,12 +82,12 @@ fn filter_headers(headers: &HeaderMap, drop_content_length: bool, drop_host: boo
     result
 }
 
-#[cfg(feature = "actix")]
+#[cfg(any(feature = "actix", feature = "rocket"))]
 type ProxyPool = HashMap<(String, Duration), Arc<ProxyService>>;
 
 /// Shared pool of `ProxyService` instances keyed by `(target_url, timeout)` so
 /// stateless framework adapters reuse `reqwest::Client` pools.
-#[cfg(feature = "actix")]
+#[cfg(any(feature = "actix", feature = "rocket"))]
 static SHARED_PROXIES: Lazy<RwLock<ProxyPool>> = Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Proxy service for forwarding requests to dev servers
@@ -128,7 +128,7 @@ impl ProxyService {
     }
 
     /// Return a pooled `ProxyService` for `(target_url, timeout)`.
-    #[cfg(feature = "actix")]
+    #[cfg(any(feature = "actix", feature = "rocket"))]
     pub(crate) fn shared(target_url: &str, timeout: Duration) -> Arc<Self> {
         let key = (target_url.to_string(), timeout);
         if let Some(existing) = SHARED_PROXIES.read().unwrap().get(&key) {
