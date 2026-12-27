@@ -22,10 +22,89 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract changelog
-        id: changelog
+      - name: Verify version and changelog
         run: |
-          awk '/^## \[${{ steps.version.outputs.version }}\]/{found=1; next} /^## \[/{if(found) exit} found{print}' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          version_re="${version//./\\.}"
+
+          # Check workspace and internal crate versions match the tag
+          for spec in \
+            "Cargo.toml:^version = \"${version_re}\"$" \
+            "Cargo.toml:^heisenberg-macros = \{ path = \"heisenberg-macros\", version = \"${version_re}\" \}$" \
+            "cargo-heisenberg/Cargo.toml:^heisenberg = \{ path = \"\.\.\", version = \"${version_re}\" \}$"
+          do
+            file="${spec%%:*}"
+            pattern="${spec#*:}"
+            if ! grep -qE "$pattern" "$file"; then
+              echo "::error::Version mismatch in $file (expected $version)"
+              exit 1
+            fi
+          done
+
+          # Extract changelog section with literal heading match and require non-empty notes
+          awk -v heading="## [${version}]" '
+            index($0, heading) == 1 { found=1; next }
+            /^## \[/ { if (found) exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::error::No changelog section found for version ${version} in CHANGELOG.md"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run release checks
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo test --workspace --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+      - name: Dry-run workspace publish
+        run: cargo publish --workspace --dry-run
+
+      - name: Publish crates to crates.io
+        run: |
+          # Publish in dependency order:
+          #   heisenberg-macros (no internal deps)
+          #   heisenberg        (depends on heisenberg-macros)
+          #   cargo-heisenberg  (depends on heisenberg)
+          #
+          # We tolerate the case where a crate version was already published
+          # (e.g. a previous run got partway through and we're re-running),
+          # but any other failure aborts the job loudly.
+          set -euo pipefail
+          crates=(heisenberg-macros heisenberg cargo-heisenberg)
+          last_idx=$(( ${#crates[@]} - 1 ))
+          for i in "${!crates[@]}"; do
+            crate="${crates[$i]}"
+            echo "::group::Publishing $crate"
+            if output=$(cargo publish -p "$crate" 2>&1); then
+              echo "$output"
+              echo "Published $crate"
+            elif echo "$output" | grep -qiE "already (uploaded|exists)"; then
+              echo "$output"
+              echo "$crate already published at this version, skipping"
+            else
+              echo "$output" >&2
+              echo "::error::Failed to publish $crate"
+              exit 1
+            fi
+            echo "::endgroup::"
+            if [ "$i" -lt "$last_idx" ]; then
+              echo "Waiting for crates.io index to update..."
+              sleep 30
+            fi
+          done
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Create or update GitHub Release
         run: |
@@ -41,38 +120,3 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Publish crates to crates.io
-        run: |
-          # Publish in dependency order:
-          #   heisenberg-macros (no internal deps)
-          #   heisenberg        (depends on heisenberg-macros)
-          #   cargo-heisenberg  (depends on heisenberg)
-          #
-          # We tolerate the case where a crate version was already published
-          # (e.g. a previous run got partway through and we're re-running),
-          # but any other failure aborts the job loudly.
-          set -euo pipefail
-          crates=(heisenberg-macros heisenberg cargo-heisenberg)
-          for crate in "${crates[@]}"; do
-            echo "::group::Publishing $crate"
-            if output=$(cargo publish -p "$crate" 2>&1); then
-              echo "$output"
-              echo "Published $crate"
-            elif echo "$output" | grep -qiE "already (uploaded|exists)"; then
-              echo "$output"
-              echo "$crate already published at this version, skipping"
-            else
-              echo "$output" >&2
-              echo "::error::Failed to publish $crate"
-              exit 1
-            fi
-            echo "::endgroup::"
-            echo "Waiting for crates.io index to update..."
-            sleep 30
-          done
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
