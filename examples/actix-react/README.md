@@ -24,7 +24,7 @@ This example uses **no heisenberg.toml** file. Everything is inferred automatica
 - **Build command**: `npm run build` (from package.json scripts)
 - **Dev server**: `http://localhost:5173` (from vite.config.js)
 
-Heisenberg checks for frontend directories in this order: `./web`, `./frontend`, then root.
+Heisenberg checks for frontend directories in this order: `./web`, then `./frontend`.
 
 ## Development (Proxy Mode)
 

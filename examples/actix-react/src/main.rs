@@ -1,4 +1,4 @@
-use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer, Responder};
+use actix_web::{web, App, HttpResponse, HttpServer, Responder};
 use chrono::Utc;
 use heisenberg::Heisenberg;
 use serde::Serialize;
@@ -22,13 +22,6 @@ async fn api_hello() -> impl Responder {
     })
 }
 
-async fn spa_handler(
-    req: HttpRequest,
-    config: web::Data<Heisenberg>,
-) -> actix_web::Result<HttpResponse> {
-    heisenberg::adapters::actix::serve_spa(&req, &config).await
-}
-
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     println!("🚀 Actix-React example on http://127.0.0.1:8080");
@@ -41,7 +34,7 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(config.clone())
             .route("/api/hello", web::get().to(api_hello))
-            .default_service(web::to(spa_handler))
+            .default_service(web::to(heisenberg::adapters::actix::spa_handler))
     })
     .bind(("127.0.0.1", 8080))?
     .run()

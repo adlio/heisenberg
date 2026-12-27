@@ -10,5 +10,5 @@ edition = "2021"
 heisenberg = { path = "../..", features = ["actix"] }
 actix-web = "4.0"
 serde = { version = "1.0", features = ["derive"] }
-rust-embed = "8.0"
+rust-embed = "8.6"
 chrono = "0.4"

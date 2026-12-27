@@ -11,4 +11,4 @@ heisenberg = { path = "../..", features = ["rocket"] }
 chrono = "0.4"
 rocket = { version = "0.5", features = ["json"] }
 serde_json = "1.0"
-rust-embed = "8.0"
+rust-embed = "8.6"
