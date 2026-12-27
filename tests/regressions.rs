@@ -615,6 +615,73 @@ async fn dev_server_stops_when_layer_is_dropped() {
     assert!(!is_running());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn crashing_dev_server_fails_fast() {
+    use heisenberg::core::config::GlobalSettings;
+    use heisenberg::services::ProcessManager;
+    use std::time::Instant;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProcessManager::with_settings(&GlobalSettings {
+        health_check_interval: Duration::from_millis(50),
+        proxy_timeout: Duration::from_secs(5),
+        process_startup_timeout: Duration::from_secs(5),
+    });
+
+    let start = Instant::now();
+    let result = pm
+        .start_process(
+            "crash",
+            &["sh".to_string(), "-c".to_string(), "exit 1".to_string()],
+            dir.path(),
+            &format!("http://127.0.0.1:{unused_port}"),
+            false,
+        )
+        .await;
+
+    assert!(result.is_err(), "crashing dev server should fail");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "crashing dev server should fail fast instead of waiting for startup timeout (took {:?})",
+        start.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn crashing_dev_server_on_occupied_port_fails() {
+    use heisenberg::core::config::GlobalSettings;
+    use heisenberg::services::ProcessManager;
+
+    let occupied_url = start_dev_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProcessManager::with_settings(&GlobalSettings {
+        health_check_interval: Duration::from_millis(50),
+        proxy_timeout: Duration::from_secs(5),
+        process_startup_timeout: Duration::from_secs(5),
+    });
+
+    let result = pm
+        .start_process(
+            "port-conflict",
+            &["sh".to_string(), "-c".to_string(), "exit 1".to_string()],
+            dir.path(),
+            &occupied_url,
+            false,
+        )
+        .await;
+
+    assert!(
+        result.is_err(),
+        "dev server that exits immediately on an occupied port must fail instead of declaring the existing server healthy"
+    );
+}
+
 #[cfg(feature = "actix")]
 mod actix {
     use super::*;

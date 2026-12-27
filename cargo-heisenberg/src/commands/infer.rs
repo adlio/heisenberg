@@ -43,6 +43,7 @@ pub fn find_output_dir(working_dir: &Path) -> PathBuf {
 pub fn infer_build_command(working_dir: &Path) -> Option<String> {
     let content = std::fs::read_to_string(working_dir.join("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let pm = heisenberg::utils::PackageManager::detect(working_dir, None);
 
     json.get("scripts")
         .and_then(|s| s.as_object())
@@ -50,7 +51,7 @@ pub fn infer_build_command(working_dir: &Path) -> Option<String> {
             ["build", "build:release", "build:dist"]
                 .iter()
                 .find(|name| scripts.contains_key(**name))
-                .map(|name| format!("npm run {}", name))
+                .map(|name| pm.run_script_command(name))
         })
 }
 
@@ -159,5 +160,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(infer_build_command(temp.path()), None);
+    }
+
+    #[test]
+    fn test_infer_build_command_detects_package_manager() {
+        for (lockfile, expected) in [
+            ("pnpm-lock.yaml", "pnpm run build"),
+            ("yarn.lock", "yarn run build"),
+            ("bun.lock", "bun run build"),
+        ] {
+            let temp = TempDir::new().unwrap();
+            fs::write(
+                temp.path().join("package.json"),
+                r#"{"scripts":{"build":"vite build"}}"#,
+            )
+            .unwrap();
+            fs::write(temp.path().join(lockfile), "").unwrap();
+
+            assert_eq!(
+                infer_build_command(temp.path()),
+                Some(expected.to_string()),
+                "lockfile {lockfile}"
+            );
+        }
     }
 }

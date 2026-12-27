@@ -3,7 +3,9 @@
 use crate::core::config::GlobalSettings;
 use crate::error::HeisenbergError;
 use crate::services::health::HealthChecker;
-use crate::utils::{command as create_command, kill_process_tree, open_browser};
+use crate::utils::{
+    command as create_command, kill_process_tree, open_browser, shell_command, PackageManager,
+};
 use std::collections::HashMap;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,59 @@ pub struct ProcessManager {
 struct ProcessHandle {
     child: Child,
     startup_time: Instant,
+}
+
+/// Split leading `KEY=VALUE` environment variable assignments from a command slice.
+fn split_env_prefix(command: &[String]) -> (Vec<(&str, &str)>, &[String]) {
+    let mut envs = Vec::new();
+    let mut idx = 0;
+    while let Some(token) = command.get(idx) {
+        if let Some((key, val)) = token.split_once('=') {
+            let valid_key = !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !key.as_bytes()[0].is_ascii_digit();
+            if valid_key {
+                envs.push((key, val));
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    (envs, &command[idx..])
+}
+
+fn spawn_command(
+    program: &str,
+    args: &[String],
+    envs: &[(&str, &str)],
+    working_dir: &std::path::Path,
+) -> std::io::Result<Child> {
+    let mut cmd = create_command(program);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .current_dir(working_dir)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        // pnpm 10+ ships a shebang-less sh shim on Unix which returns ENOEXEC (8)
+        // when invoked directly via execve/posix_spawn. Fall back to `sh -c 'exec "$@"'`.
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(8) => {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", r#"exec "$@""#, "--"])
+                .arg(program)
+                .args(args)
+                .envs(envs.iter().copied())
+                .current_dir(working_dir)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            sh.spawn()
+        }
+        Err(err) => Err(err),
+    }
 }
 
 impl ProcessManager {
@@ -46,7 +101,10 @@ impl ProcessManager {
     }
 
     /// Ensure dependencies are installed (checks for node_modules)
-    fn ensure_dependencies_installed(working_dir: &std::path::Path) -> Result<(), HeisenbergError> {
+    fn ensure_dependencies_installed(
+        working_dir: &std::path::Path,
+        command: &[String],
+    ) -> Result<(), HeisenbergError> {
         let node_modules = working_dir.join("node_modules");
         let package_json = working_dir.join("package.json");
 
@@ -60,38 +118,64 @@ impl ProcessManager {
             return Ok(());
         }
 
+        let explicit = command.join(" ");
+        let pm = PackageManager::detect(working_dir, Some(&explicit));
+        let install_cmd = pm.install_command();
+
         #[cfg(feature = "logging")]
         info!(
             working_dir = %working_dir.display(),
-            "Dependencies not found, running npm install..."
+            command = %install_cmd,
+            "Dependencies not found, installing..."
         );
 
-        println!("📦 Installing dependencies in {}...", working_dir.display());
+        println!(
+            "📦 Installing dependencies with `{}` in {}...",
+            install_cmd,
+            working_dir.display()
+        );
         println!("   This may take a minute on first run...");
 
-        let output = create_command("npm")
-            .arg("install")
+        let output = shell_command(&install_cmd)
             .current_dir(working_dir)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()
             .map_err(|e| {
                 HeisenbergError::process(
-                    format!("Failed to run npm install: {}", e),
-                    "• Ensure npm is installed and in PATH\n• Check if package.json is valid\n• Try running 'npm install' manually in the web directory"
+                    format!("Failed to run {}: {}", install_cmd, e),
+                    format!(
+                        "• Ensure {} is installed and in PATH\n• Check if package.json is valid\n• Try running '{}' manually in the web directory",
+                        pm.program(),
+                        install_cmd
+                    ),
                 )
             })?;
 
         if !output.status.success() {
             return Err(HeisenbergError::process(
-                "npm install failed - see output above for details".to_string(),
-                "• Check package.json for errors\n• Ensure npm registry is accessible\n• Try deleting package-lock.json and node_modules, then retry\n• Run 'npm install' manually to see full error details"
+                format!("{} failed - see output above for details", install_cmd),
+                format!(
+                    "• Check package.json for errors\n• Ensure your package registry is accessible\n• Run '{}' manually to see full error details",
+                    install_cmd
+                ),
             ));
         }
 
         println!("✅ Dependencies installed successfully");
 
         Ok(())
+    }
+
+    fn take_exited_status(&self, route_id: &str) -> Option<std::process::ExitStatus> {
+        let mut processes = self.processes.lock().unwrap();
+        let exited = processes
+            .get_mut(route_id)
+            .and_then(|handle| handle.child.try_wait().ok().flatten());
+        if exited.is_some() {
+            processes.remove(route_id);
+        }
+        exited
     }
 
     /// Start a frontend dev server process
@@ -123,7 +207,8 @@ impl ProcessManager {
             "Starting frontend dev server process"
         );
 
-        if command.is_empty() {
+        let (envs, rest) = split_env_prefix(command);
+        if rest.is_empty() {
             return Err(HeisenbergError::process(
                 "Empty command provided",
                 "• Specify a dev command like ['npm', 'run', 'dev']\n• Check your package.json scripts section\n• Use .dev_command() to set a custom command"
@@ -139,18 +224,27 @@ impl ProcessManager {
         println!("   Proxying to: {}", dev_server_url);
 
         // Check and install dependencies if needed
-        Self::ensure_dependencies_installed(working_dir)?;
+        Self::ensure_dependencies_installed(working_dir, command)?;
 
-        let mut cmd = create_command(&command[0]);
-        cmd.args(&command[1..])
-            .current_dir(working_dir)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        let health_checker = HealthChecker::new(dev_server_url.to_string())
+            .with_poll_interval(self.health_check_interval);
+        let was_already_healthy = health_checker.is_healthy().await;
+        if was_already_healthy {
+            #[cfg(feature = "logging")]
+            warn!(
+                dev_server_url = %dev_server_url,
+                "A server is already responding at the dev server URL before startup"
+            );
+            eprintln!(
+                "⚠️  A server is already responding at {} before starting the dev server.",
+                dev_server_url
+            );
+        }
 
-        let child = cmd.spawn().map_err(|e| {
+        let child = spawn_command(&rest[0], &rest[1..], &envs, working_dir).map_err(|e| {
             HeisenbergError::process(
                 format!("Failed to start process '{}': {}", command.join(" "), e),
-                "• Ensure the command exists (npm, yarn, pnpm)\n• Check if package.json exists in the working directory\n• Verify the working directory path is correct\n• Try running the command manually to test it"
+                "• Ensure the command exists (npm, pnpm, yarn, bun)\n• Check if package.json exists in the working directory\n• Verify the working directory path is correct\n• Try running the command manually to test it"
             )
         })?;
 
@@ -164,12 +258,83 @@ impl ProcessManager {
             .unwrap()
             .insert(route_id.to_string(), handle);
 
-        // Wait for the dev server to become healthy
-        let health_checker = HealthChecker::new(dev_server_url.to_string())
-            .with_poll_interval(self.health_check_interval);
-        health_checker
-            .wait_for_healthy(self.startup_timeout)
-            .await?;
+        // Wait for the dev server to become healthy, failing immediately if the child exits
+        let start = Instant::now();
+        if was_already_healthy {
+            // Give an immediately-crashing child (e.g. port already in use) a moment to exit
+            // before accepting the pre-existing server as healthy.
+            tokio::time::sleep(self.startup_timeout.min(Duration::from_millis(50))).await;
+        }
+
+        let mut healthy = false;
+        loop {
+            if let Some(status) = self.take_exited_status(route_id) {
+                let extra = if was_already_healthy {
+                    format!(
+                        "\n• Another process is already listening at {}",
+                        dev_server_url
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(HeisenbergError::process(
+                    format!(
+                        "Dev server '{}' exited before becoming healthy ({})",
+                        command.join(" "),
+                        status
+                    ),
+                    format!(
+                        "• Check the dev server output above for errors\n• Try running '{}' manually in {}{}",
+                        command.join(" "),
+                        working_dir.display(),
+                        extra
+                    ),
+                ));
+            }
+
+            if health_checker.is_healthy().await {
+                healthy = true;
+                break;
+            }
+
+            let elapsed = start.elapsed();
+            if elapsed >= self.startup_timeout {
+                break;
+            }
+
+            let remaining = self.startup_timeout.saturating_sub(elapsed);
+            tokio::time::sleep(self.health_check_interval.min(remaining)).await;
+        }
+
+        if !healthy {
+            if let Some(status) = self.take_exited_status(route_id) {
+                return Err(HeisenbergError::process(
+                    format!(
+                        "Dev server '{}' exited before becoming healthy ({})",
+                        command.join(" "),
+                        status
+                    ),
+                    format!(
+                        "• Check the dev server output above for errors\n• Try running '{}' manually in {}",
+                        command.join(" "),
+                        working_dir.display()
+                    ),
+                ));
+            }
+            let _ = self.stop_process(route_id);
+            return Err(HeisenbergError::health_check(
+                format!(
+                    "Dev server at {} did not start within {:?}",
+                    dev_server_url, self.startup_timeout
+                ),
+                format!(
+                    "• Check if the dev server process is listening on {}\n• Look for error messages in the terminal output above\n• Try running '{}' manually in {}\n• Some servers need more time - consider increasing process_startup_timeout",
+                    dev_server_url,
+                    command.join(" "),
+                    working_dir.display()
+                ),
+            ));
+        }
 
         #[cfg(feature = "logging")]
         info!(
@@ -259,5 +424,30 @@ impl Default for ProcessManager {
 impl Drop for ProcessManager {
     fn drop(&mut self) {
         let _ = self.stop_all_processes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_env_prefix() {
+        let cmd: Vec<String> = ["PORT=4000", "NODE_ENV=development", "vite", "--host"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (envs, rest) = split_env_prefix(&cmd);
+        assert_eq!(envs, vec![("PORT", "4000"), ("NODE_ENV", "development")]);
+        assert_eq!(rest, &["vite".to_string(), "--host".to_string()]);
+
+        // Non-env tokens stop splitting
+        let plain: Vec<String> = ["vite", "--port=4000"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (envs, rest) = split_env_prefix(&plain);
+        assert!(envs.is_empty());
+        assert_eq!(rest, &["vite".to_string(), "--port=4000".to_string()]);
     }
 }
