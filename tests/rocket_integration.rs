@@ -130,11 +130,27 @@ async fn test_rocket_query_string_preserved() {
 }
 
 #[test]
-fn test_rocket_spa_routes_returns_two_routes() {
+fn test_rocket_spa_routes_cover_all_http_methods() {
     use heisenberg::adapters::rocket::spa_routes;
+    use rocket::http::Method;
 
     let routes = spa_routes();
-    assert_eq!(routes.len(), 2);
+    assert_eq!(routes.len(), 14);
+    for method in [
+        Method::Get,
+        Method::Post,
+        Method::Put,
+        Method::Patch,
+        Method::Delete,
+        Method::Head,
+        Method::Options,
+    ] {
+        assert_eq!(
+            routes.iter().filter(|r| r.method == method).count(),
+            2,
+            "expected root and catchall routes for {method}"
+        );
+    }
 }
 
 // =============================================================================

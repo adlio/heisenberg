@@ -186,7 +186,7 @@ HttpServer::new(move || {
 ### Rocket
 
 In rocket, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
-You'll need to hard-refresh to see JS app changes. Only GET requests are proxied.
+You'll need to hard-refresh to see JS app changes.
 
 ```rust
 #[launch]

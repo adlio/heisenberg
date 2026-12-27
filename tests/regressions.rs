@@ -722,4 +722,138 @@ mod rocket_adapter {
             (200, "GET /?a=1 None ".to_string())
         );
     }
+
+    #[tokio::test]
+    #[serial]
+    async fn proxy_forwards_method_body_headers_and_redirects() {
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+
+        let upstream = Router::new()
+            .route("/redirect", any(|| async { Redirect::to("/target") }))
+            .route(
+                "/cookies",
+                get(|| async {
+                    let mut headers = HeaderMap::new();
+                    headers.append("set-cookie", "a=1".parse().unwrap());
+                    headers.append("set-cookie", "b=2".parse().unwrap());
+                    headers.insert("x-custom-resp", "ok".parse().unwrap());
+                    (headers, "baked")
+                }),
+            )
+            .fallback(echo);
+        let dev_server = format!("http://{}", serve(upstream).await);
+
+        let config = Heisenberg::new()
+            .route("/*", spa())
+            .dev_server(&dev_server)
+            .build();
+        let rocket = rocket::build().manage(config).mount("/", spa_routes());
+        let client = Client::untracked(rocket).await.unwrap();
+
+        // POST with custom header, query string, and body
+        let resp = client
+            .post("/admin/x.vue?type=style")
+            .header(rocket::http::Header::new("x-test", "yes"))
+            .body("payload")
+            .dispatch()
+            .await;
+        assert_eq!(resp.status().code, 200);
+        assert_eq!(
+            resp.into_string().await.unwrap(),
+            r#"POST /admin/x.vue?type=style Some("yes") payload"#
+        );
+
+        // Redirects are returned to the client rather than followed
+        let resp = client.get("/redirect").dispatch().await;
+        assert_eq!(resp.status().code, 303);
+        assert_eq!(resp.headers().get_one("location"), Some("/target"));
+
+        // Multiple response headers (including multiple Set-Cookie) are preserved
+        let resp = client.get("/cookies").dispatch().await;
+        assert_eq!(resp.status().code, 200);
+        assert_eq!(resp.headers().get_one("x-custom-resp"), Some("ok"));
+        let cookies: Vec<&str> = resp.headers().get("set-cookie").collect();
+        assert_eq!(cookies, vec!["a=1", "b=2"]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn proxy_streams_sse_beyond_proxy_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+
+        let release_second = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_clone = release_second.clone();
+        let upstream = Router::new().route(
+            "/events",
+            get(move || {
+                let release = release_clone.clone();
+                async move {
+                    let (etx, erx) = tokio::sync::mpsc::channel::<
+                        Result<hyper::body::Bytes, std::convert::Infallible>,
+                    >(4);
+                    tokio::spawn(async move {
+                        let _ = etx
+                            .send(Ok(hyper::body::Bytes::from("data: first\n\n")))
+                            .await;
+                        release.notified().await;
+                        let _ = etx
+                            .send(Ok(hyper::body::Bytes::from("data: second\n\n")))
+                            .await;
+                        std::future::pending::<()>().await;
+                    });
+                    let stream = futures_util::stream::unfold(erx, |mut r| async move {
+                        r.recv().await.map(|item| (item, r))
+                    });
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let dev_server = format!("http://{}", serve(upstream).await);
+
+        let config = Heisenberg::new()
+            .proxy_timeout(Duration::from_millis(250))
+            .route("/*", spa())
+            .dev_server(&dev_server)
+            .build();
+        let rocket = rocket::build().manage(config).mount("/", spa_routes());
+        let client = Client::untracked(rocket).await.unwrap();
+
+        let mut resp = client.get("/events").dispatch().await;
+        assert_eq!(resp.status().code, 200);
+
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_millis(500), resp.read(&mut buf))
+            .await
+            .expect("timed out waiting for first SSE chunk in Rocket")
+            .unwrap();
+        assert_eq!(&buf[..n], b"data: first\n\n");
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        release_second.notify_one();
+
+        let n = tokio::time::timeout(Duration::from_millis(500), resp.read(&mut buf))
+            .await
+            .expect("timed out waiting for second SSE chunk in Rocket")
+            .unwrap();
+        assert_eq!(&buf[..n], b"data: second\n\n");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn embed_non_get_returns_not_found() {
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+        register_assets();
+        let config = Heisenberg::new().route("/*", spa()).build();
+        let rocket = rocket::build().manage(config).mount("/", spa_routes());
+        let client = Client::untracked(rocket).await.unwrap();
+
+        let resp = client.post("/unknown").body("data").dispatch().await;
+        assert_eq!(resp.status().code, 404);
+    }
 }
