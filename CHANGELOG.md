@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The HTTP proxy now streams responses (Axum and Actix) and request uploads (Axum) instead of buffering whole bodies, allowing Server-Sent Events and large transfers to work.
+- `proxy_timeout` now bounds connecting and receiving response headers on streamed requests rather than cutting off open streams after 30s.
+- Forwarded proxy requests drop the client `Host` header so upstream dev servers (such as Vite 6's `allowedHosts` check) receive their own host.
+- The Actix adapter reuses a pooled HTTP client per target URL instead of creating one on every request.
+- WebSocket proxying trims trailing slashes on `dev_server` instead of sending a double slash.
+
 ### Internal
 
 - CI now runs the test suite on macOS and Windows in addition to Linux.

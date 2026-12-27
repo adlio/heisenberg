@@ -47,7 +47,7 @@ http-body-util = "0.1"
 # checks. Disable default features to avoid pulling in native-tls/OpenSSL
 # (which dynamically links libssl) and use the pure-Rust rustls backend so
 # consuming binaries stay portable.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rust-embed = "8.6"
 once_cell = "1.19"
 ctor = "0.2"

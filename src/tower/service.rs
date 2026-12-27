@@ -161,40 +161,57 @@ where
                                 route_config.dev_proxy_url
                             );
                             let (parts, body) = req.into_parts();
-                            let body = match body.collect().await {
-                                Ok(body) => body.to_bytes(),
-                                Err(e) => {
-                                    return Ok(Response::builder()
-                                        .status(400)
-                                        .body(B::from(Bytes::from(format!(
-                                            "Failed to read request body: {}",
-                                            e
-                                        ))))
-                                        .unwrap());
-                                }
-                            };
+                            let req_body = body_to_reqwest(body);
                             match proxy
-                                .proxy_request_with_body(
-                                    parts.method,
+                                .forward_stream(
+                                    parts.method.clone(),
                                     &path,
                                     query.as_deref(),
                                     &headers,
-                                    body,
+                                    req_body,
                                 )
                                 .await
                             {
-                                Ok(response) => {
-                                    let (parts, body) = response.into_parts();
-                                    let bytes = body.collect().await.unwrap().to_bytes();
-                                    return Ok(Response::from_parts(parts, B::from(bytes)));
+                                Ok((status, mut response_headers, upstream)) => {
+                                    if std::any::TypeId::of::<B>()
+                                        == std::any::TypeId::of::<axum::body::Body>()
+                                    {
+                                        let stream_body =
+                                            axum::body::Body::from_stream(upstream.bytes_stream());
+                                        let boxed: Box<dyn std::any::Any> = Box::new(stream_body);
+                                        let body = *boxed.downcast::<B>().expect("TypeId matched");
+                                        let mut response = Response::new(body);
+                                        *response.status_mut() = status;
+                                        *response.headers_mut() = response_headers;
+                                        return Ok(response);
+                                    }
+
+                                    // Fallback for custom non-Axum body types that only implement From<Bytes>
+                                    if parts.method != hyper::Method::HEAD {
+                                        response_headers.remove(hyper::header::CONTENT_LENGTH);
+                                    }
+                                    match upstream.bytes().await {
+                                        Ok(bytes) => {
+                                            let mut response = Response::new(B::from(bytes));
+                                            *response.status_mut() = status;
+                                            *response.headers_mut() = response_headers;
+                                            return Ok(response);
+                                        }
+                                        Err(e) => {
+                                            let err_resp = proxy.error_page_response(&e);
+                                            let (parts, body) = err_resp.into_parts();
+                                            let bytes = body.collect().await.unwrap().to_bytes();
+                                            return Ok(Response::from_parts(parts, B::from(bytes)));
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     #[cfg(feature = "logging")]
                                     debug!(error = %e, "Proxy request failed");
-                                    return Ok(Response::builder()
-                                        .status(503)
-                                        .body(B::from(Bytes::from(format!("Proxy error: {}", e))))
-                                        .unwrap());
+                                    let err_resp = proxy.error_page_response(&e);
+                                    let (parts, body) = err_resp.into_parts();
+                                    let bytes = body.collect().await.unwrap().to_bytes();
+                                    return Ok(Response::from_parts(parts, B::from(bytes)));
                                 }
                             }
                         }
@@ -236,4 +253,38 @@ where
             }
         })
     }
+}
+
+/// Stream any `hyper::body::Body` into `reqwest::Body` without buffering it in memory.
+fn body_to_reqwest<B>(body: B) -> Option<reqwest::Body>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: std::error::Error + Send + Sync,
+{
+    use hyper::body::Buf;
+
+    if body.size_hint().exact() == Some(0) {
+        return None;
+    }
+
+    let stream = futures_util::stream::unfold(Box::pin(body), |mut body| async move {
+        loop {
+            match body.as_mut().frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(mut data) = frame.into_data() {
+                        let bytes = data.copy_to_bytes(data.remaining());
+                        if !bytes.is_empty() {
+                            return Some((Ok(bytes), body));
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    return Some((Err(std::io::Error::other(err.to_string())), body));
+                }
+                None => return None,
+            }
+        }
+    });
+    Some(reqwest::Body::wrap_stream(stream))
 }
