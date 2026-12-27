@@ -120,12 +120,22 @@ async fn proxy_request(
         }
     }
 
-    let response = ProxyService::with_timeout(route_config.dev_proxy_url.clone(), timeout)
-        .forward(method, req.path(), req.uri().query(), &headers, body)
-        .await
-        .map_err(|e| actix_web::error::ErrorBadGateway(format!("Proxy error: {}", e)))?;
+    let req_body = (!body.is_empty()).then(|| reqwest::Body::from(body));
+    let (status, response_headers, upstream) =
+        ProxyService::shared(&route_config.dev_proxy_url, timeout)
+            .forward_stream(method, req.path(), req.uri().query(), &headers, req_body)
+            .await
+            .map_err(|e| actix_web::error::ErrorBadGateway(format!("Proxy error: {}", e)))?;
 
-    to_actix_response(response).await
+    let mut actix_response = HttpResponse::build(
+        actix_web::http::StatusCode::from_u16(status.as_u16())
+            .unwrap_or(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    for (name, value) in &response_headers {
+        actix_response.append_header((name.as_str(), value.as_bytes()));
+    }
+
+    Ok(actix_response.streaming(upstream.bytes_stream()))
 }
 
 /// Convert a hyper response to an Actix response

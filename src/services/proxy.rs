@@ -4,21 +4,52 @@ use crate::core::config::GlobalSettings;
 use crate::error::HeisenbergError;
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{HeaderName, CONNECTION, CONTENT_LENGTH};
+use hyper::header::{HeaderName, CONNECTION, CONTENT_LENGTH, HOST};
 use hyper::{HeaderMap, Method, Response, StatusCode};
+#[cfg(feature = "actix")]
+use once_cell::sync::Lazy;
+#[cfg(feature = "actix")]
+use std::collections::HashMap;
+use std::fmt;
+#[cfg(feature = "actix")]
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_tungstenite::WebSocketStream;
 
 type Body = Full<Bytes>;
 
-/// Copy the headers that are meant for the final recipient
+/// Failure while forwarding a request to an upstream dev server
+#[derive(Debug)]
+pub(crate) enum ProxyForwardError {
+    /// Upstream transport or HTTP error
+    Reqwest(reqwest::Error),
+    /// Timed out waiting for upstream response headers
+    Timeout(Duration),
+}
+
+impl fmt::Display for ProxyForwardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reqwest(e) => write!(f, "{e}"),
+            Self::Timeout(d) => write!(f, "timed out after {d:?} waiting for dev server response"),
+        }
+    }
+}
+
+impl From<reqwest::Error> for ProxyForwardError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Reqwest(err)
+    }
+}
+
+/// Copy end-to-end headers, dropping hop-by-hop headers.
 ///
-/// Drops hop-by-hop headers, which only describe a single connection, and
-/// `Content-Length`, which is recomputed from the buffered body.
-fn end_to_end_headers(headers: &HeaderMap) -> HeaderMap {
-    const HOP_BY_HOP: [&str; 9] = [
+/// Optionally drops `Content-Length` (when recomputed from a buffered body or
+/// replaced by chunked upload streaming) and `Host` (for outgoing requests so
+/// the upstream sees its own host rather than the proxy's).
+fn filter_headers(headers: &HeaderMap, drop_content_length: bool, drop_host: bool) -> HeaderMap {
+    const HOP_BY_HOP: [&str; 8] = [
         "connection",
-        "content-length",
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
@@ -39,17 +70,31 @@ fn end_to_end_headers(headers: &HeaderMap) -> HeaderMap {
 
     let mut result = HeaderMap::new();
     for (name, value) in headers {
-        if !HOP_BY_HOP.contains(&name.as_str()) && !connection_headers.contains(name) {
-            result.append(name.clone(), value.clone());
+        if HOP_BY_HOP.contains(&name.as_str())
+            || connection_headers.contains(name)
+            || (drop_content_length && *name == CONTENT_LENGTH)
+            || (drop_host && *name == HOST)
+        {
+            continue;
         }
+        result.append(name.clone(), value.clone());
     }
     result
 }
+
+#[cfg(feature = "actix")]
+type ProxyPool = HashMap<(String, Duration), Arc<ProxyService>>;
+
+/// Shared pool of `ProxyService` instances keyed by `(target_url, timeout)` so
+/// stateless framework adapters reuse `reqwest::Client` pools.
+#[cfg(feature = "actix")]
+static SHARED_PROXIES: Lazy<RwLock<ProxyPool>> = Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Proxy service for forwarding requests to dev servers
 pub struct ProxyService {
     target_url: String,
     client: reqwest::Client,
+    timeout: Duration,
 }
 
 impl ProxyService {
@@ -59,18 +104,41 @@ impl ProxyService {
     }
 
     /// Create a new proxy service with a request timeout
+    ///
+    /// For streaming requests, the timeout bounds connecting and receiving
+    /// upstream response headers so long-lived streams (such as Server-Sent
+    /// Events) and large transfers are not cut off mid-body.
     pub fn with_timeout(target_url: String, timeout: Duration) -> Self {
-        // Configure client for optimal connection pooling
+        // Configure client for optimal connection pooling. Avoid a global
+        // total-transfer timeout on the client so SSE and large streams stay alive.
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(timeout)
+            .connect_timeout(timeout)
             // Redirects (and any cookies they set) are for the browser to handle
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to create HTTP client");
 
-        Self { target_url, client }
+        Self {
+            target_url,
+            client,
+            timeout,
+        }
+    }
+
+    /// Return a pooled `ProxyService` for `(target_url, timeout)`.
+    #[cfg(feature = "actix")]
+    pub(crate) fn shared(target_url: &str, timeout: Duration) -> Arc<Self> {
+        let key = (target_url.to_string(), timeout);
+        if let Some(existing) = SHARED_PROXIES.read().unwrap().get(&key) {
+            return existing.clone();
+        }
+        let mut cache = SHARED_PROXIES.write().unwrap();
+        cache
+            .entry(key)
+            .or_insert_with(|| Arc::new(Self::with_timeout(target_url.to_string(), timeout)))
+            .clone()
     }
 
     /// Proxy a GET request to the target server
@@ -97,12 +165,53 @@ impl ProxyService {
     ) -> Result<Response<Body>, HeisenbergError> {
         match self.forward(method, path, query, headers, body).await {
             Ok(response) => Ok(response),
-            Err(e) => Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("content-type", "text/html")
-                .body(Full::new(Bytes::from(self.create_error_page(&e))))
-                .unwrap()),
+            Err(e) => Ok(self.error_page_response(&e)),
         }
+    }
+
+    /// Build a 503 HTML troubleshooting response for upstream proxy failures
+    pub(crate) fn error_page_response(&self, error: &impl fmt::Display) -> Response<Body> {
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("content-type", "text/html")
+            .body(Full::new(Bytes::from(self.create_error_page(error))))
+            .unwrap()
+    }
+
+    /// Forward a request to the target server and stream the upstream response.
+    ///
+    /// `self.timeout` applies while connecting and waiting for response headers,
+    /// leaving the response stream open for SSE and large downloads.
+    pub(crate) async fn forward_stream(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &hyper::HeaderMap,
+        body: Option<reqwest::Body>,
+    ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyForwardError> {
+        let mut target_url = format!("{}{}", self.target_url.trim_end_matches('/'), path);
+        if let Some(q) = query {
+            target_url.push('?');
+            target_url.push_str(q);
+        }
+
+        let mut req = self
+            .client
+            .request(method, &target_url)
+            .headers(filter_headers(headers, true, true));
+        if let Some(body) = body {
+            req = req.body(body);
+        }
+
+        let upstream = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| ProxyForwardError::Timeout(self.timeout))??;
+        let status = upstream.status();
+        // Keep Content-Length when streaming unchanged bytes (preserves download
+        // progress bars and HEAD responses).
+        let response_headers = filter_headers(upstream.headers(), false, false);
+        Ok((status, response_headers, upstream))
     }
 
     /// Forward a request to the target server and read the whole response
@@ -113,34 +222,24 @@ impl ProxyService {
         query: Option<&str>,
         headers: &hyper::HeaderMap,
         body: Bytes,
-    ) -> Result<Response<Body>, reqwest::Error> {
-        let mut target_url = format!("{}{}", self.target_url.trim_end_matches('/'), path);
-        if let Some(q) = query {
-            target_url.push('?');
-            target_url.push_str(q);
+    ) -> Result<Response<Body>, ProxyForwardError> {
+        let req_body = (!body.is_empty()).then(|| reqwest::Body::from(body));
+        let (status, mut response_headers, upstream) = self
+            .forward_stream(method.clone(), path, query, headers, req_body)
+            .await?;
+
+        // Recompute Content-Length from buffered bytes (except HEAD which has no body)
+        if method != Method::HEAD {
+            response_headers.remove(CONTENT_LENGTH);
         }
 
-        let mut req = self
-            .client
-            .request(method.clone(), &target_url)
-            .headers(end_to_end_headers(headers));
-        if !body.is_empty() {
-            req = req.body(body);
-        }
+        let bytes = tokio::time::timeout(self.timeout, upstream.bytes())
+            .await
+            .map_err(|_| ProxyForwardError::Timeout(self.timeout))??;
 
-        let upstream = req.send().await?;
-        let status = upstream.status();
-        let mut headers = end_to_end_headers(upstream.headers());
-        // A HEAD response has no body to recompute the length from
-        if method == Method::HEAD {
-            if let Some(length) = upstream.headers().get(CONTENT_LENGTH) {
-                headers.insert(CONTENT_LENGTH, length.clone());
-            }
-        }
-
-        let mut response = Response::new(Full::new(upstream.bytes().await?));
+        let mut response = Response::new(Full::new(bytes));
         *response.status_mut() = status;
-        *response.headers_mut() = headers;
+        *response.headers_mut() = response_headers;
         Ok(response)
     }
 
@@ -165,10 +264,14 @@ impl ProxyService {
             .query()
             .map(|q| format!("?{}", q))
             .unwrap_or_default();
-        let ws_url = self
-            .target_url
-            .replace("http://", "ws://")
-            .replace("https://", "wss://");
+        let trimmed_target = self.target_url.trim_end_matches('/');
+        let ws_url = if let Some(rest) = trimmed_target.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else if let Some(rest) = trimmed_target.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else {
+            trimmed_target.to_string()
+        };
         let target = format!("{}{}{}", ws_url, path, query);
 
         // Get the WebSocket key for the response
@@ -304,7 +407,7 @@ impl ProxyService {
     }
 
     /// Create an enhanced error page for dev server unavailability
-    fn create_error_page(&self, error: &reqwest::Error) -> String {
+    fn create_error_page(&self, error: &impl fmt::Display) -> String {
         format!(
             r#"<!DOCTYPE html>
 <html>

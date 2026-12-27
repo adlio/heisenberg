@@ -161,6 +161,244 @@ async fn websocket_proxy_negotiates_subprotocol() {
 
 #[tokio::test]
 #[serial]
+async fn websocket_proxy_trims_trailing_slash() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+    let dev_server = format!("{}/", start_dev_server().await);
+    let config = Heisenberg::new()
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let addr = serve(Router::new().layer(HeisenbergLayer::new(config))).await;
+
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("sec-websocket-protocol", "vite-hmr".parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    assert_eq!(response.headers()["sec-websocket-protocol"], "vite-hmr");
+    let message = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+    assert_eq!(
+        message.unwrap().unwrap().unwrap().into_text().unwrap(),
+        "connected"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn tower_proxy_streams_sse_beyond_proxy_timeout() {
+    use futures_util::StreamExt;
+
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+
+    let release_second = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_clone = release_second.clone();
+    let upstream = Router::new().route(
+        "/events",
+        get(move || {
+            let release = release_clone.clone();
+            async move {
+                let (etx, erx) = tokio::sync::mpsc::channel::<
+                    Result<hyper::body::Bytes, std::convert::Infallible>,
+                >(4);
+                tokio::spawn(async move {
+                    let _ = etx
+                        .send(Ok(hyper::body::Bytes::from("data: first\n\n")))
+                        .await;
+                    release.notified().await;
+                    let _ = etx
+                        .send(Ok(hyper::body::Bytes::from("data: second\n\n")))
+                        .await;
+                    // Keep stream open indefinitely until dropped
+                    std::future::pending::<()>().await;
+                });
+                let stream = futures_util::stream::unfold(erx, |mut r| async move {
+                    r.recv().await.map(|item| (item, r))
+                });
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let dev_server = format!("http://{}", serve(upstream).await);
+
+    let config = Heisenberg::new()
+        .proxy_timeout(Duration::from_millis(250))
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let app = Router::new().layer(HeisenbergLayer::new(config));
+
+    let response = app.oneshot(get_request("/events")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+
+    let mut body = response.into_body().into_data_stream();
+
+    // First SSE chunk must arrive immediately while stream is still open
+    let first = tokio::time::timeout(Duration::from_millis(500), body.next())
+        .await
+        .expect("timed out waiting for first SSE chunk (proxy buffered response)")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, "data: first\n\n");
+
+    // Wait longer than proxy_timeout (250ms), then send second chunk
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    release_second.notify_one();
+
+    let second = tokio::time::timeout(Duration::from_millis(500), body.next())
+        .await
+        .expect("timed out waiting for second SSE chunk (proxy timeout killed stream)")
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, "data: second\n\n");
+}
+
+#[tokio::test]
+#[serial]
+async fn tower_proxy_times_out_hung_headers() {
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+
+    let upstream = Router::new().route(
+        "/hang",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "too late"
+        }),
+    );
+    let dev_server = format!("http://{}", serve(upstream).await);
+
+    let config = Heisenberg::new()
+        .proxy_timeout(Duration::from_millis(200))
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let app = Router::new().layer(HeisenbergLayer::new(config));
+
+    let (status, _, _) =
+        tokio::time::timeout(Duration::from_secs(2), send(app, get_request("/hang")))
+            .await
+            .expect("proxy did not time out hung upstream headers");
+    assert_eq!(status, 503);
+}
+
+#[tokio::test]
+#[serial]
+async fn tower_proxy_streams_request_upload() {
+    use futures_util::StreamExt;
+
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+
+    let got_first = std::sync::Arc::new(tokio::sync::Notify::new());
+    let got_first_clone = got_first.clone();
+
+    let upstream = Router::new().route(
+        "/upload",
+        any(move |req: Request| {
+            let notify = got_first_clone.clone();
+            async move {
+                let mut stream = req.into_body().into_data_stream();
+                let mut collected = Vec::new();
+                if let Some(Ok(first)) = stream.next().await {
+                    collected.extend_from_slice(&first);
+                    notify.notify_one();
+                }
+                while let Some(Ok(chunk)) = stream.next().await {
+                    collected.extend_from_slice(&chunk);
+                }
+                String::from_utf8(collected).unwrap()
+            }
+        }),
+    );
+    let dev_server = format!("http://{}", serve(upstream).await);
+
+    let config = Heisenberg::new()
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let addr = serve(Router::new().layer(HeisenbergLayer::new(config))).await;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<hyper::body::Bytes, std::io::Error>>(2);
+    let stream =
+        futures_util::stream::unfold(
+            rx,
+            |mut r| async move { r.recv().await.map(|item| (item, r)) },
+        );
+
+    // Send first chunk; do NOT send second chunk until upstream proves it received the first!
+    tx.send(Ok(hyper::body::Bytes::from("chunk1-")))
+        .await
+        .unwrap();
+    let got_first_wait = got_first.clone();
+    tokio::spawn(async move {
+        got_first_wait.notified().await;
+        let _ = tx.send(Ok(hyper::body::Bytes::from("chunk2"))).await;
+    });
+
+    let req = Request::post("/upload")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let _ = addr;
+    // Drive through the Tower service directly so we don't need reqwest::Body::wrap_stream in test
+    let config2 = Heisenberg::new()
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let app = Router::new().layer(HeisenbergLayer::new(config2));
+
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(2), send(app, req))
+        .await
+        .expect("timed out — proxy buffered entire request body instead of streaming");
+    assert_eq!(status, 200);
+    assert_eq!(body, "chunk1-chunk2");
+}
+
+#[tokio::test]
+#[serial]
+async fn tower_proxy_rewrites_host_header_to_upstream() {
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+
+    let upstream = Router::new().route(
+        "/host",
+        get(|headers: HeaderMap| async move {
+            headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        }),
+    );
+    let upstream_addr = serve(upstream).await;
+    let dev_server = format!("http://{upstream_addr}");
+
+    let config = Heisenberg::new()
+        .route("/*", spa())
+        .dev_server(&dev_server)
+        .build();
+    let app = Router::new().layer(HeisenbergLayer::new(config));
+
+    let req = Request::get("/host")
+        .header("host", "myapp.local:3000")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, upstream_addr);
+}
+
+#[tokio::test]
+#[serial]
 async fn mode_override_wins_over_environment() {
     let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
     let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
@@ -350,6 +588,86 @@ mod actix {
         }
         let req = test::TestRequest::with_uri("/administrator");
         assert_eq!(send(config, req).await.0, 404);
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn proxy_streams_sse_beyond_proxy_timeout() {
+        use actix_web::body::MessageBody;
+        use futures_util::StreamExt;
+
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+
+        let release_second = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_clone = release_second.clone();
+        let upstream = Router::new().route(
+            "/events",
+            get(move || {
+                let release = release_clone.clone();
+                async move {
+                    let (etx, erx) = tokio::sync::mpsc::channel::<
+                        Result<hyper::body::Bytes, std::convert::Infallible>,
+                    >(4);
+                    tokio::spawn(async move {
+                        let _ = etx
+                            .send(Ok(hyper::body::Bytes::from("data: first\n\n")))
+                            .await;
+                        release.notified().await;
+                        let _ = etx
+                            .send(Ok(hyper::body::Bytes::from("data: second\n\n")))
+                            .await;
+                        std::future::pending::<()>().await;
+                    });
+                    let stream = futures_util::stream::unfold(erx, |mut r| async move {
+                        r.recv().await.map(|item| (item, r))
+                    });
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let dev_server = format!("http://{}", serve(upstream).await);
+
+        let config = Heisenberg::new()
+            .proxy_timeout(Duration::from_millis(250))
+            .route("/*", spa())
+            .dev_server(&dev_server)
+            .build();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(config))
+                .default_service(web::to(spa_handler)),
+        )
+        .await;
+
+        let response =
+            test::call_service(&app, test::TestRequest::with_uri("/events").to_request()).await;
+        assert_eq!(response.status().as_u16(), 200);
+
+        let mut body = Box::pin(futures_util::stream::poll_fn({
+            let mut inner = Box::pin(response.into_body());
+            move |cx| inner.as_mut().poll_next(cx)
+        }));
+
+        let first = tokio::time::timeout(Duration::from_millis(500), body.next())
+            .await
+            .expect("timed out waiting for first SSE chunk in Actix")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "data: first\n\n");
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        release_second.notify_one();
+
+        let second = tokio::time::timeout(Duration::from_millis(500), body.next())
+            .await
+            .expect("timed out waiting for second SSE chunk in Actix")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, "data: second\n\n");
     }
 }
 
