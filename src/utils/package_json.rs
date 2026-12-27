@@ -16,20 +16,135 @@ pub struct PackageJson {
     pub version: Option<String>,
 }
 
+/// JavaScript package manager detected for a frontend project
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageManager {
+    /// npm (`package-lock.json` or default)
+    Npm,
+    /// pnpm (`pnpm-lock.yaml`)
+    Pnpm,
+    /// Yarn (`yarn.lock`)
+    Yarn,
+    /// Bun (`bun.lock` or `bun.lockb`)
+    Bun,
+}
+
+impl PackageManager {
+    /// Executable name for this package manager
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+        }
+    }
+
+    /// Shell command string to install dependencies (e.g., `"pnpm install"`)
+    pub fn install_command(self) -> String {
+        format!("{} install", self.program())
+    }
+
+    /// Command vector to run a `package.json` script (e.g., `["pnpm", "run", "dev"]`)
+    pub fn run_script_args(self, script: &str) -> Vec<String> {
+        vec![
+            self.program().to_string(),
+            "run".to_string(),
+            script.to_string(),
+        ]
+    }
+
+    /// Shell command string to run a `package.json` script (e.g., `"pnpm run build"`)
+    pub fn run_script_command(self, script: &str) -> String {
+        format!("{} run {}", self.program(), script)
+    }
+
+    /// Identify a package manager from an explicit command string (e.g., `"pnpm build"` or `"PORT=4000 bun run dev"`)
+    pub fn from_command(cmd: &str) -> Option<Self> {
+        let token = cmd.split_whitespace().find(|t| {
+            // Skip leading KEY=VALUE environment assignments
+            !matches!(t.split_once('='), Some((k, _)) if !k.is_empty() && !k.contains(['/', '\\']))
+        })?;
+        Self::from_program_token(token)
+    }
+
+    /// Identify a package manager from a single program token or path
+    fn from_program_token(token: &str) -> Option<Self> {
+        let trimmed = token.trim_matches(['"', '\'']);
+        let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+        let lower = basename.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".cmd")
+            .or_else(|| lower.strip_suffix(".exe"))
+            .or_else(|| lower.strip_suffix(".bat"))
+            .unwrap_or(&lower);
+        match stem {
+            "npm" => Some(Self::Npm),
+            "pnpm" => Some(Self::Pnpm),
+            "yarn" | "yarnpkg" => Some(Self::Yarn),
+            "bun" => Some(Self::Bun),
+            _ => None,
+        }
+    }
+
+    /// Detect the package manager for `working_dir`, honoring an explicit command first,
+    /// then `packageManager` in `package.json`, then lockfiles in `working_dir` (and its
+    /// immediate parent for monorepos), defaulting to [`PackageManager::Npm`].
+    pub fn detect(working_dir: &Path, explicit_command: Option<&str>) -> Self {
+        if let Some(pm) = explicit_command.and_then(Self::from_command) {
+            return pm;
+        }
+        if let Some(pm) = Self::from_package_json_field(working_dir) {
+            return pm;
+        }
+        if let Some(pm) = Self::from_lockfile(working_dir) {
+            return pm;
+        }
+        if let Some(parent) = working_dir.parent() {
+            if let Some(pm) = Self::from_lockfile(parent) {
+                return pm;
+            }
+        }
+        Self::Npm
+    }
+
+    fn from_package_json_field(dir: &Path) -> Option<Self> {
+        let content = std::fs::read_to_string(dir.join("package.json")).ok()?;
+        let json: Value = serde_json::from_str(&content).ok()?;
+        let field = json.get("packageManager")?.as_str()?;
+        let name = field.split('@').next().unwrap_or(field).trim();
+        Self::from_program_token(name)
+    }
+
+    fn from_lockfile(dir: &Path) -> Option<Self> {
+        if dir.join("pnpm-lock.yaml").exists() {
+            Some(Self::Pnpm)
+        } else if dir.join("yarn.lock").exists() {
+            Some(Self::Yarn)
+        } else if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
+            Some(Self::Bun)
+        } else if dir.join("package-lock.json").exists() || dir.join("npm-shrinkwrap.json").exists()
+        {
+            Some(Self::Npm)
+        } else {
+            None
+        }
+    }
+}
+
 /// Infer development configuration from a working directory (app directory)
 pub fn infer_from_working_dir(working_dir: &Path) -> Result<InferredConfig, HeisenbergError> {
     let package_json_path = find_package_json(working_dir)?;
     let package_json = parse_package_json(&package_json_path)?;
-    let dev_command = infer_dev_command(&package_json);
+    let package_dir = package_json_path.parent().unwrap_or(working_dir);
+    let package_manager = PackageManager::detect(package_dir, None);
+    let dev_command = infer_dev_command_with_pm(&package_json, package_manager);
 
     let dev_port =
         read_vite_config_port(working_dir).unwrap_or_else(|| infer_dev_port(&package_json));
 
     Ok(InferredConfig {
-        working_dir: package_json_path
-            .parent()
-            .unwrap_or(working_dir)
-            .to_path_buf(),
+        working_dir: package_dir.to_path_buf(),
         package_json_path,
         dev_command,
         dev_port,
@@ -200,10 +315,16 @@ fn find_dev_script(package_json: &PackageJson) -> Option<&str> {
         })
 }
 
-/// Infer development command from package.json scripts
-fn infer_dev_command(package_json: &PackageJson) -> Vec<String> {
+/// Infer development command from package.json scripts using the detected package manager
+fn infer_dev_command_with_pm(package_json: &PackageJson, pm: PackageManager) -> Vec<String> {
     let script = find_dev_script(package_json).unwrap_or("dev");
-    vec!["npm".to_string(), "run".to_string(), script.to_string()]
+    pm.run_script_args(script)
+}
+
+/// Infer development command from package.json scripts
+#[cfg(test)]
+fn infer_dev_command(package_json: &PackageJson) -> Vec<String> {
+    infer_dev_command_with_pm(package_json, PackageManager::Npm)
 }
 
 /// Infer development server port from package.json scripts
@@ -252,15 +373,26 @@ fn default_port_for_script(script: &str) -> Option<u16> {
     }
 }
 
-/// Try to read port from vite.config.js
+/// Try to read port from vite.config.*
 fn read_vite_config_port(working_dir: &Path) -> Option<u16> {
-    let vite_configs = ["vite.config.js", "vite.config.ts", "vite.config.mjs"];
+    let vite_configs = [
+        "vite.config.js",
+        "vite.config.ts",
+        "vite.config.mjs",
+        "vite.config.mts",
+        "vite.config.cjs",
+        "vite.config.cts",
+    ];
 
     for config_name in &vite_configs {
         let config_path = working_dir.join(config_name);
         if let Ok(content) = std::fs::read_to_string(&config_path) {
-            // Remove all whitespace and newlines to handle any formatting
-            let normalized: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+            // Strip comments before removing whitespace so commented-out ports are ignored
+            let without_comments = strip_js_comments(&content);
+            let normalized: String = without_comments
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
 
             if let Some(port) = find_server_port(&normalized) {
                 return Some(port);
@@ -268,6 +400,56 @@ fn read_vite_config_port(working_dir: &Path) -> Option<u16> {
         }
     }
     None
+}
+
+/// Remove `//` line comments and `/* ... */` block comments outside JS strings
+fn strip_js_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut string_quote: Option<char> = None;
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = string_quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if c == q {
+                string_quote = None;
+            }
+            continue;
+        }
+
+        match c {
+            '\'' | '"' | '`' => {
+                string_quote = Some(c);
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+
+    out
 }
 
 /// Find `server.port` in a Vite config that has had its whitespace removed
@@ -619,6 +801,107 @@ mod tests {
         ] {
             assert_eq!(find_server_port(config), expected, "{config}");
         }
+    }
+
+    #[test]
+    fn test_read_vite_config_port_ignores_comments() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_content = r#"
+            export default {
+                // server: { port: 9999 },
+                /* server: {
+                    port: 8888
+                }, */
+                server: {
+                    // port: 4000,
+                    /* port: 4001, */
+                    port: 5174
+                }
+            }
+        "#;
+        fs::write(temp_dir.path().join("vite.config.js"), config_content).unwrap();
+
+        assert_eq!(read_vite_config_port(temp_dir.path()), Some(5174));
+    }
+
+    #[test]
+    fn test_read_vite_config_port_mts_and_cjs() {
+        for filename in ["vite.config.mts", "vite.config.cjs", "vite.config.cts"] {
+            let temp_dir = TempDir::new().unwrap();
+            fs::write(
+                temp_dir.path().join(filename),
+                "export default { server: { port: 6123 } }",
+            )
+            .unwrap();
+            assert_eq!(
+                read_vite_config_port(temp_dir.path()),
+                Some(6123),
+                "{filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_infer_from_working_dir_detects_package_manager() {
+        for (lockfile, expected_pm) in [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+            ("package-lock.json", "npm"),
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            fs::write(
+                temp_dir.path().join("package.json"),
+                r#"{"scripts":{"dev":"vite"}}"#,
+            )
+            .unwrap();
+            fs::write(temp_dir.path().join(lockfile), "").unwrap();
+
+            let inferred = infer_from_working_dir(temp_dir.path()).unwrap();
+            assert_eq!(
+                inferred.dev_command,
+                vec![expected_pm, "run", "dev"],
+                "lockfile {lockfile}"
+            );
+        }
+
+        // packageManager field in package.json (Corepack)
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("package.json"),
+            r#"{"packageManager":"pnpm@10.0.0","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let inferred = infer_from_working_dir(temp_dir.path()).unwrap();
+        assert_eq!(inferred.dev_command, vec!["pnpm", "run", "dev"]);
+    }
+
+    #[test]
+    fn test_package_manager_detect_priority_and_monorepo() {
+        let root = TempDir::new().unwrap();
+        let web = root.path().join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+
+        // Inherits lockfile from parent directory (monorepo)
+        assert_eq!(PackageManager::detect(&web, None), PackageManager::Pnpm);
+
+        // Explicit command overrides lockfile & handles env prefixes + Windows .cmd
+        assert_eq!(
+            PackageManager::detect(&web, Some("PORT=4000 bun run dev")),
+            PackageManager::Bun
+        );
+        assert_eq!(
+            PackageManager::detect(&web, Some(r#"C:\tools\yarn.cmd dev"#)),
+            PackageManager::Yarn
+        );
+        // Non-package-manager explicit command falls back to detected lockfile
+        assert_eq!(
+            PackageManager::detect(&web, Some("npx vite")),
+            PackageManager::Pnpm
+        );
     }
 
     #[test]
