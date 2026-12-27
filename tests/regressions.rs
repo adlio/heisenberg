@@ -446,7 +446,16 @@ async fn app_routes_win_over_spa_wildcard() {
 #[serial]
 async fn embedded_paths_cannot_escape() {
     register_assets();
-    for path in ["../secret", "%2e%2e/secret", "a/..%2f../secret"] {
+    for path in [
+        "../secret",
+        "%2e%2e/secret",
+        "a/..%2f../secret",
+        "%5cWindows%5cwin.ini",
+        "/%5c%5cserver%5cshare",
+        "C:/Windows/win.ini",
+        "C:%5cWindows%5cwin.ini",
+        "index.html%00.txt",
+    ] {
         let result = heisenberg::services::embed_registry::serve_embedded_asset(
             DIST,
             path,
@@ -454,6 +463,84 @@ async fn embedded_paths_cannot_escape() {
         );
         assert!(result.is_err(), "{path}");
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn embed_missing_assets_return_404_while_client_routes_fallback() {
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+    register_assets();
+    let config = Heisenberg::new().route("/*", spa()).build();
+    let app = Router::new().layer(HeisenbergLayer::new(config));
+
+    // Missing static assets must 404 rather than returning 200 index.html
+    for missing in [
+        "/assets/stale-chunk.js",
+        "/styles.css",
+        "/favicon.ico",
+        "/images/missing.png",
+        "/app.js.map",
+    ] {
+        let (status, _, _) = send(app.clone(), get_request(missing)).await;
+        assert_eq!(status, 404, "expected 404 for missing asset {missing}");
+    }
+
+    // Extensionless and dotted client-side routes still fall back to index.html
+    for route in ["/dashboard", "/users/jane.doe", "/v1.2/docs"] {
+        let (status, _, body) = send(app.clone(), get_request(route)).await;
+        assert_eq!(status, 200, "expected 200 fallback for {route}");
+        assert_eq!(body, "INDEX", "{route}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn embed_sets_cache_headers_and_handles_etag_304() {
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+    register_assets();
+    let config = Heisenberg::new().route("/*", spa()).build();
+    let app = Router::new().layer(HeisenbergLayer::new(config));
+
+    // HTML / fallback responses must not be cached without revalidation
+    let (status, headers, _) = send(app.clone(), get_request("/")).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert!(headers.contains_key("etag"));
+
+    // Static assets get Cache-Control and ETag, and honor If-None-Match -> 304
+    let (status, headers, body) = send(app.clone(), get_request("/app.js")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "SCRIPT");
+    assert_eq!(headers["cache-control"], "public, max-age=3600");
+    let etag = headers["etag"].to_str().unwrap().to_string();
+
+    let conditional = Request::get("/app.js")
+        .header("if-none-match", &etag)
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, body) = send(app, conditional).await;
+    assert_eq!(status, 304);
+    assert_eq!(headers["etag"], etag.as_str());
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+#[serial]
+async fn embed_non_get_does_not_serve_index_html() {
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+    register_assets();
+    let config = Heisenberg::new().route("/*", spa()).build();
+    let app = Router::new()
+        .route("/health", get(|| async { "healthy" }))
+        .layer(HeisenbergLayer::new(config));
+
+    let post_unknown = Request::post("/unknown").body(Body::empty()).unwrap();
+    let (status, _, _) = send(app.clone(), post_unknown).await;
+    assert_eq!(status, 404);
+
+    let post_health = Request::post("/health").body(Body::empty()).unwrap();
+    let (status, _, _) = send(app, post_health).await;
+    assert_eq!(status, 405);
 }
 
 /// `ConcurrencyLimit` panics if an instance is called without being polled ready

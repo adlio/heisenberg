@@ -89,7 +89,17 @@ async fn serve_spa_with_body(
             let timeout = config.global_settings().proxy_timeout;
             proxy_request(req, body, route_config, timeout).await
         }
-        Mode::Embed => serve_embedded_asset(req.path(), route_config).await,
+        Mode::Embed => {
+            if !matches!(
+                *req.method(),
+                actix_web::http::Method::GET | actix_web::http::Method::HEAD
+            ) {
+                return Err(actix_web::error::ErrorNotFound(
+                    "No matching SPA route found",
+                ));
+            }
+            serve_embedded_asset(req, route_config).await
+        }
     }
 }
 
@@ -162,13 +172,19 @@ async fn to_actix_response(
 
 /// Serve embedded asset from embed registry
 async fn serve_embedded_asset(
-    path: &str,
+    req: &HttpRequest,
     route_config: &SpaRouteConfig,
 ) -> ActixResult<HttpResponse> {
-    match crate::services::embed_registry::serve_embedded_asset(
+    let if_none_match = req
+        .headers()
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok());
+
+    match crate::services::embed_registry::serve_embedded_asset_conditional(
         &route_config.embed_dir.to_string_lossy(),
-        strip_route_prefix(&route_config.pattern, path),
+        strip_route_prefix(&route_config.pattern, req.path()),
         route_config.fallback_file.as_deref(),
+        if_none_match,
     ) {
         Ok(response) => to_actix_response(response).await,
         Err(_) => Err(actix_web::error::ErrorNotFound(
