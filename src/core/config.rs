@@ -709,4 +709,68 @@ output_dir = "./admin/dist"
         assert_eq!(url, "http://localhost:4444");
         assert_eq!(cmd, vec!["npm", "run", "dev"]);
     }
+
+    #[test]
+    fn route_validation_and_builder_setters() {
+        let valid = Heisenberg::new()
+            .mode_override(Mode::Embed)
+            .route("/*", crate::EmbeddedSpa::new("./dist", ""))
+            .open_browser(true)
+            .fallback_file("app.html")
+            .pattern("/app/*")
+            .build();
+        assert_eq!(valid.mode(), Mode::Embed);
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.routes()[0].pattern, "/app/*");
+        assert!(valid.routes()[0].open_browser);
+        assert_eq!(valid.routes()[0].fallback_file.as_deref(), Some("app.html"));
+
+        // Duplicate route pattern
+        let dup = Heisenberg::new()
+            .route("/*", crate::EmbeddedSpa::new("./a", ""))
+            .route("/*", crate::EmbeddedSpa::new("./b", ""))
+            .build();
+        let err = dup.validate().unwrap_err().to_string();
+        assert!(err.contains("Duplicate route pattern"), "{err}");
+        assert!(err.contains(".route()"), "{err}");
+
+        // Empty pattern
+        let empty_pat = Heisenberg::new()
+            .route("", crate::EmbeddedSpa::new("./dist", ""))
+            .build();
+        assert!(empty_pat.validate().is_err());
+
+        // Empty dev_command
+        let empty_cmd = Heisenberg::new()
+            .route("/*", crate::EmbeddedSpa::new("./dist", ""))
+            .dev_command(Vec::<String>::new())
+            .build();
+        assert!(empty_cmd.validate().is_err());
+
+        // Empty dev_proxy_url
+        let empty_url = Heisenberg::new()
+            .route("/*", crate::EmbeddedSpa::new("./dist", ""))
+            .dev_server("")
+            .build();
+        assert!(empty_url.validate().is_err());
+
+        // Invalid dev_proxy_url scheme
+        let bad_scheme = Heisenberg::new()
+            .route("/*", crate::EmbeddedSpa::new("./dist", ""))
+            .dev_server("ftp://localhost:5173")
+            .build();
+        assert!(bad_scheme.validate().is_err());
+    }
+
+    #[test]
+    fn split_command_line_handles_escapes_and_quotes() {
+        assert_eq!(
+            split_command_line(r#"vite --root my\ web\ dir --flag "a\\b\c""#),
+            vec!["vite", "--root", "my web dir", "--flag", r#"a\b\c"#]
+        );
+        assert_eq!(
+            split_command_line(r#"cmd 'single \ literal' plain"#),
+            vec!["cmd", r#"single \ literal"#, "plain"]
+        );
+    }
 }

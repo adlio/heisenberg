@@ -39,3 +39,47 @@ pub fn detect_mime_type(path: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::detect_mime_type;
+
+    #[test]
+    fn detects_all_supported_mime_types_case_insensitively() {
+        for (path, expected) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("page.HTM", "text/html; charset=utf-8"),
+            ("style.css", "text/css; charset=utf-8"),
+            ("app.js", "application/javascript; charset=utf-8"),
+            ("mod.mjs", "application/javascript; charset=utf-8"),
+            ("data.json", "application/json"),
+            ("app.js.map", "application/json"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("pkg.wasm", "application/wasm"),
+            ("robots.txt", "text/plain; charset=utf-8"),
+            ("feed.xml", "application/xml"),
+            ("doc.pdf", "application/pdf"),
+            ("a.png", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.JPEG", "image/jpeg"),
+            ("a.gif", "image/gif"),
+            ("a.webp", "image/webp"),
+            ("a.avif", "image/avif"),
+            ("a.svg", "image/svg+xml"),
+            ("favicon.ico", "image/x-icon"),
+            ("font.woff", "font/woff"),
+            ("font.woff2", "font/woff2"),
+            ("font.ttf", "font/ttf"),
+            ("font.otf", "font/otf"),
+            ("audio.mp3", "audio/mpeg"),
+            ("audio.wav", "audio/wav"),
+            ("audio.ogg", "audio/ogg"),
+            ("video.mp4", "video/mp4"),
+            ("video.webm", "video/webm"),
+            ("unknown.bin", "application/octet-stream"),
+            ("no_extension", "application/octet-stream"),
+        ] {
+            assert_eq!(detect_mime_type(path), expected, "{path}");
+        }
+    }
+}

@@ -1010,4 +1010,192 @@ mod rocket_adapter {
         let resp = client.post("/unknown").body("data").dispatch().await;
         assert_eq!(resp.status().code, 404);
     }
+
+    #[tokio::test]
+    #[serial]
+    async fn serve_spa_direct_and_unregistered_embed_dir() {
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+        register_assets();
+        let unregistered = EmbeddedSpa::new("./never-registered-rocket-dir", "");
+        let config = Heisenberg::new().route("/missing/*", unregistered).build();
+        let rocket = rocket::build().manage(config).mount("/", spa_routes());
+        let client = Client::untracked(rocket).await.unwrap();
+
+        let resp = client.get("/missing/index.html").dispatch().await;
+        assert_eq!(resp.status().code, 404);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn process_manager_skips_spawn_when_autostart_disabled() {
+    use heisenberg::services::ProcessManager;
+
+    let _autostart = EnvGuard::set("HEISENBERG_AUTOSTART_ORIGIN", "false");
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProcessManager::new();
+
+    pm.start_process("external", &[], dir.path(), "http://127.0.0.1:9", false)
+        .await
+        .unwrap();
+    assert!(!pm.is_process_running("external"));
+}
+
+#[tokio::test]
+#[serial]
+async fn tower_proxy_custom_body_fallback_ws_error_and_missing_embed_dir() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+    let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
+
+    // Start a raw TCP server that serves /ok and truncates /truncated
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /truncated ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncustom!")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let inner = tower::service_fn(|_req: Request<Full<Bytes>>| async {
+        Ok::<_, std::convert::Infallible>(
+            Response::builder()
+                .status(404)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+    });
+
+    let config = Heisenberg::new()
+        .route("/*", spa())
+        .dev_server(&format!("http://{addr}"))
+        .build();
+    let mut svc = HeisenbergLayer::new(config).layer(inner);
+
+    // Custom body type Full<Bytes> uses the non-axum::body::Body fallback path
+    let req = Request::builder()
+        .uri("/ok")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = svc.ready().await.unwrap().call(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"custom!");
+
+    // Truncated body on fallback path returns 503 error page
+    let req = Request::builder()
+        .uri("/truncated")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = svc.ready().await.unwrap().call(req).await.unwrap();
+    assert_eq!(resp.status(), 503);
+
+    // WebSocket upgrade missing Sec-WebSocket-Key returns 503
+    let ws_req = Request::builder()
+        .uri("/ws")
+        .header("upgrade", "websocket")
+        .header("connection", "Upgrade")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = svc.ready().await.unwrap().call(ws_req).await.unwrap();
+    assert_eq!(resp.status(), 503);
+
+    server.abort();
+
+    // Embed mode with unregistered dir returns 404
+    let _embed = EnvGuard::set("HEISENBERG_MODE", "embed");
+    let inner2 = tower::service_fn(|_req: Request<Full<Bytes>>| async {
+        Ok::<_, std::convert::Infallible>(
+            Response::builder()
+                .status(404)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+    });
+    let missing_cfg = Heisenberg::new()
+        .route("/*", EmbeddedSpa::new("./never-registered-tower-dir", ""))
+        .build();
+    let mut embed_svc = HeisenbergLayer::new(missing_cfg).layer(inner2);
+    let req = Request::builder()
+        .uri("/index.html")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = embed_svc.ready().await.unwrap().call(req).await.unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[cfg(feature = "actix")]
+#[tokio::test]
+#[serial]
+async fn actix_embed_non_get_unregistered_and_conditional_304() {
+    use actix_web::{test, web, App};
+    use heisenberg::adapters::actix::spa_handler;
+
+    let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+    register_assets();
+
+    let config = Heisenberg::new()
+        .route(
+            "/missing/*",
+            EmbeddedSpa::new("./never-registered-actix-dir", ""),
+        )
+        .route("/*", spa())
+        .build();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(config))
+            .default_service(web::to(spa_handler)),
+    )
+    .await;
+
+    // POST in embed mode returns 404
+    let post_resp = test::call_service(&app, test::TestRequest::post().uri("/").to_request()).await;
+    assert_eq!(post_resp.status().as_u16(), 404);
+
+    // Unregistered embed dir returns 404
+    let missing_resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/missing/index.html")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(missing_resp.status().as_u16(), 404);
+
+    // ETag + If-None-Match returns 304 Not Modified
+    let first = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+    assert_eq!(first.status().as_u16(), 200);
+    let etag = first
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let second = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/")
+            .insert_header(("if-none-match", etag))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(second.status().as_u16(), 304);
 }
