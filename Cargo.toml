@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "cargo-heisenberg",
+    "heisenberg-config",
     "heisenberg-macros",
 ]
 resolver = "2"
