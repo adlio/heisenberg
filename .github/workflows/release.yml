@@ -31,8 +31,11 @@ jobs:
           # Check workspace and internal crate versions match the tag
           for spec in \
             "Cargo.toml:^version = \"${version_re}\"$" \
+            "Cargo.toml:^heisenberg-config = \{ path = \"heisenberg-config\", version = \"${version_re}\" \}$" \
             "Cargo.toml:^heisenberg-macros = \{ path = \"heisenberg-macros\", version = \"${version_re}\" \}$" \
-            "cargo-heisenberg/Cargo.toml:^heisenberg = \{ path = \"\.\.\", version = \"${version_re}\" \}$"
+            "heisenberg-macros/Cargo.toml:^heisenberg-config = \{ path = \"\.\./heisenberg-config\", version = \"${version_re}\" \}$" \
+            "cargo-heisenberg/Cargo.toml:^heisenberg = \{ path = \"\.\.\", version = \"${version_re}\" \}$" \
+            "cargo-heisenberg/Cargo.toml:^heisenberg-config = \{ path = \"\.\./heisenberg-config\", version = \"${version_re}\" \}$"
           do
             file="${spec%%:*}"
             pattern="${spec#*:}"
