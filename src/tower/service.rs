@@ -217,13 +217,24 @@ where
                         }
                     }
                     Mode::Embed => {
+                        if !matches!(req.method(), &hyper::Method::GET | &hyper::Method::HEAD) {
+                            return match inner_service.call(req).await {
+                                Ok(response) => Ok(response.into()),
+                                Err(e) => Err(e),
+                            };
+                        }
+
                         let stripped_path = strip_route_prefix(&route_config.pattern, &path);
+                        let if_none_match = headers
+                            .get(hyper::header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok());
 
                         // Serve from embedded assets only
-                        match crate::services::embed_registry::serve_embedded_asset(
+                        match crate::services::embed_registry::serve_embedded_asset_conditional(
                             &route_config.embed_dir.to_string_lossy(),
                             stripped_path,
                             route_config.fallback_file.as_deref(),
+                            if_none_match,
                         ) {
                             Ok(response) => {
                                 let (parts, body) = response.into_parts();

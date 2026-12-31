@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarded proxy requests drop the client `Host` header so upstream dev servers (such as Vite 6's `allowedHosts` check) receive their own host.
 - The Actix adapter reuses a pooled HTTP client per target URL instead of creating one on every request.
 - WebSocket proxying trims trailing slashes on `dev_server` instead of sending a double slash.
+- Embedded asset serving rejects Windows drive prefixes, UNC/root backslashes, and NUL bytes in addition to `..` traversal.
+- Missing static assets (e.g. stale `.js`/`.css`/image files) now return `404` instead of falling back to `200 index.html`, while client-side routes (including dotted paths like `/users/jane.doe`) still fall back to `index.html`.
+- Embedded assets now include `ETag` and `Cache-Control` headers (`no-cache` for HTML/fallback, `public, max-age=3600` for other assets) and respond with `304 Not Modified` on matching `If-None-Match` (Axum and Actix).
+- Non-GET/HEAD requests in embed mode no longer return `200 index.html` (Axum and Actix).
 
 ### Internal
 
