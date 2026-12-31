@@ -45,6 +45,15 @@ pub enum HeisenbergError {
         hint: String,
     },
 
+    /// Proxy error with actionable troubleshooting guidance
+    #[error("Proxy error: {message}\n\nTroubleshooting:\n{hint}")]
+    Proxy {
+        /// The error message
+        message: String,
+        /// Troubleshooting hint
+        hint: String,
+    },
+
     /// Proxy request failed
     #[error("Proxy request failed: {0}\n\nTroubleshooting:\n• Check if the frontend dev server is running\n• Verify the proxy URL is correct\n• Ensure the dev server accepts connections from localhost")]
     ProxyError(#[from] reqwest::Error),
@@ -95,12 +104,35 @@ impl HeisenbergError {
         }
     }
 
-    /// Create a proxy error with message
-    pub fn proxy(message: impl Into<String>, _hint: impl Into<String>) -> Self {
-        Self::Config {
+    /// Create a proxy error with message and troubleshooting hint
+    pub fn proxy(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        let hint = if hint.is_empty() {
+            "• Check if the dev server is running\n• Verify the proxy URL is correct".to_string()
+        } else {
+            hint
+        };
+        Self::Proxy {
             message: message.into(),
-            hint: "• Check if the dev server is running\n• Verify the proxy URL is correct"
-                .to_string(),
+            hint,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_constructor_returns_proxy_variant_and_preserves_hint() {
+        let custom = HeisenbergError::proxy("bad gateway", "restart vite");
+        assert!(matches!(custom, HeisenbergError::Proxy { .. }));
+        let msg = custom.to_string();
+        assert!(msg.contains("Proxy error: bad gateway"), "{msg}");
+        assert!(msg.contains("restart vite"), "{msg}");
+
+        let default_hint = HeisenbergError::proxy("timeout", "");
+        assert!(matches!(default_hint, HeisenbergError::Proxy { .. }));
+        assert!(default_hint.to_string().contains("dev server is running"));
     }
 }

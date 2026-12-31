@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Actix-web `spa_handler` now streams request uploads end-to-end via `web::Payload` instead of buffering request bodies in memory.
+- Rocket embed mode now supports `If-None-Match` → `304 Not Modified` conditional GET responses (matching Axum and Actix).
+- Dedicated `HeisenbergError::Proxy { message, hint }` variant returned by `HeisenbergError::proxy()` and `ProxyService::forward_stream`.
+
+### Changed
+
+- **Breaking**: `HeisenbergService<S>` now implements `tower::Service<Request<axum::body::Body>>` directly, removing the `TypeId`/`Any` downcast workaround and buffered fallback path.
+- **Breaking**: `ProxyService::forward_stream` is now the public streaming request forwarding API.
+
+### Removed
+
+- **Breaking**: Removed deprecated `StaticFileService` (`services::static_files`), broken `config::resolve_output_dir`, redundant buffered `ProxyService::proxy_request` / `proxy_request_with_body`, body-dropping `adapters::actix::serve_spa` (use `spa_handler`), and GET-only `adapters::rocket::serve_spa` / `FullUri` / `spa_root` / `spa_catchall` (use `spa_routes()`).
+
 ## [0.7.1] - 2026-12-31
 
 ### Added

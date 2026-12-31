@@ -18,35 +18,11 @@ use tokio_tungstenite::WebSocketStream;
 
 type Body = Full<Bytes>;
 
-/// Failure while forwarding a request to an upstream dev server
-#[derive(Debug)]
-pub(crate) enum ProxyForwardError {
-    /// Upstream transport or HTTP error
-    Reqwest(reqwest::Error),
-    /// Timed out waiting for upstream response headers
-    Timeout(Duration),
-}
-
-impl fmt::Display for ProxyForwardError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Reqwest(e) => write!(f, "{e}"),
-            Self::Timeout(d) => write!(f, "timed out after {d:?} waiting for dev server response"),
-        }
-    }
-}
-
-impl From<reqwest::Error> for ProxyForwardError {
-    fn from(err: reqwest::Error) -> Self {
-        Self::Reqwest(err)
-    }
-}
-
 /// Copy end-to-end headers, dropping hop-by-hop headers.
 ///
-/// Optionally drops `Content-Length` (when recomputed from a buffered body or
-/// replaced by chunked upload streaming) and `Host` (for outgoing requests so
-/// the upstream sees its own host rather than the proxy's).
+/// Optionally drops `Content-Length` (when replaced by chunked upload streaming)
+/// and `Host` (for outgoing requests so the upstream sees its own host rather
+/// than the proxy's).
 fn filter_headers(headers: &HeaderMap, drop_content_length: bool, drop_host: bool) -> HeaderMap {
     const HOP_BY_HOP: [&str; 8] = [
         "connection",
@@ -141,34 +117,6 @@ impl ProxyService {
             .clone()
     }
 
-    /// Proxy a GET request to the target server
-    pub async fn proxy_request(
-        &self,
-        path: &str,
-        query: Option<&str>,
-        headers: &hyper::HeaderMap,
-    ) -> Result<Response<Body>, HeisenbergError> {
-        self.proxy_request_with_body(Method::GET, path, query, headers, Bytes::new())
-            .await
-    }
-
-    /// Proxy a request with any method and body to the target server
-    ///
-    /// Returns an error page if the server can't be reached.
-    pub async fn proxy_request_with_body(
-        &self,
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        headers: &hyper::HeaderMap,
-        body: Bytes,
-    ) -> Result<Response<Body>, HeisenbergError> {
-        match self.forward(method, path, query, headers, body).await {
-            Ok(response) => Ok(response),
-            Err(e) => Ok(self.error_page_response(&e)),
-        }
-    }
-
     /// Build a 503 HTML troubleshooting response for upstream proxy failures
     pub(crate) fn error_page_response(&self, error: &impl fmt::Display) -> Response<Body> {
         Response::builder()
@@ -182,14 +130,14 @@ impl ProxyService {
     ///
     /// `self.timeout` applies while connecting and waiting for response headers,
     /// leaving the response stream open for SSE and large downloads.
-    pub(crate) async fn forward_stream(
+    pub async fn forward_stream(
         &self,
         method: Method,
         path: &str,
         query: Option<&str>,
         headers: &hyper::HeaderMap,
         body: Option<reqwest::Body>,
-    ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyForwardError> {
+    ) -> Result<(StatusCode, HeaderMap, reqwest::Response), HeisenbergError> {
         let mut target_url = format!("{}{}", self.target_url.trim_end_matches('/'), path);
         if let Some(q) = query {
             target_url.push('?');
@@ -206,41 +154,20 @@ impl ProxyService {
 
         let upstream = tokio::time::timeout(self.timeout, req.send())
             .await
-            .map_err(|_| ProxyForwardError::Timeout(self.timeout))??;
+            .map_err(|_| {
+                HeisenbergError::proxy(
+                    format!(
+                        "timed out after {:?} waiting for dev server response",
+                        self.timeout
+                    ),
+                    "",
+                )
+            })??;
         let status = upstream.status();
         // Keep Content-Length when streaming unchanged bytes (preserves download
         // progress bars and HEAD responses).
         let response_headers = filter_headers(upstream.headers(), false, false);
         Ok((status, response_headers, upstream))
-    }
-
-    /// Forward a request to the target server and read the whole response
-    pub(crate) async fn forward(
-        &self,
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        headers: &hyper::HeaderMap,
-        body: Bytes,
-    ) -> Result<Response<Body>, ProxyForwardError> {
-        let req_body = (!body.is_empty()).then(|| reqwest::Body::from(body));
-        let (status, mut response_headers, upstream) = self
-            .forward_stream(method.clone(), path, query, headers, req_body)
-            .await?;
-
-        // Recompute Content-Length from buffered bytes (except HEAD which has no body)
-        if method != Method::HEAD {
-            response_headers.remove(CONTENT_LENGTH);
-        }
-
-        let bytes = tokio::time::timeout(self.timeout, upstream.bytes())
-            .await
-            .map_err(|_| ProxyForwardError::Timeout(self.timeout))??;
-
-        let mut response = Response::new(Full::new(bytes));
-        *response.status_mut() = status;
-        *response.headers_mut() = response_headers;
-        Ok(response)
     }
 
     /// Proxy a WebSocket upgrade request
@@ -511,8 +438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_request_buffered_and_head_and_ws_errors() {
-        use http_body_util::BodyExt;
+    async fn test_forward_stream_and_head_and_ws_errors() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -537,38 +463,33 @@ mod tests {
         });
 
         let proxy = ProxyService::new(format!("http://{addr}"));
-        let resp = proxy
-            .proxy_request("/hello", Some("a=1"), &HeaderMap::new())
+        let (status, _, upstream) = proxy
+            .forward_stream(Method::GET, "/hello", Some("a=1"), &HeaderMap::new(), None)
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(status, 200);
+        let body = upstream.bytes().await.unwrap();
         assert_eq!(&body[..], b"hello");
 
-        let head = proxy
-            .forward(
-                Method::HEAD,
-                "/hello",
-                None,
-                &HeaderMap::new(),
-                Bytes::new(),
-            )
+        let (head_status, head_headers, _) = proxy
+            .forward_stream(Method::HEAD, "/hello", None, &HeaderMap::new(), None)
             .await
             .unwrap();
-        assert_eq!(head.status(), 200);
+        assert_eq!(head_status, 200);
         assert_eq!(
-            head.headers()
+            head_headers
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()),
             Some("42")
         );
 
-        // Missing Sec-WebSocket-Key returns error
+        // Missing Sec-WebSocket-Key returns HeisenbergError::Proxy
         let ws_req = hyper::Request::builder()
             .uri("/ws?token=1")
             .body(Full::new(Bytes::new()))
             .unwrap();
         let err = proxy.proxy_websocket(ws_req).await.unwrap_err();
+        assert!(matches!(err, HeisenbergError::Proxy { .. }), "{err:?}");
         assert!(err.to_string().contains("Sec-WebSocket-Key"), "{err}");
 
         // https:// target rewrites to wss:// and rejects invalid URLs cleanly
