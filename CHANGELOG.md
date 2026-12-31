@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-31
 
 ### Added
 
@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CI now runs the test suite on macOS and Windows in addition to Linux.
 - The release workflow verifies tag/crate versions, changelog notes, formatting, clippy, tests, docs, and `cargo publish --workspace --dry-run` before publishing anything, and creates the GitHub Release only after all crates publish.
+- Expanded test coverage across process lifecycle, CLI/TUI, adapters, proxy, config inference/validation, and MIME detection (~91% workspace line coverage).
 - Removed redundant `package.homepage` manifest entries matching `package.repository`.
 
 ## [0.7.0] - 2026-12-26
