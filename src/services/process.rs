@@ -450,4 +450,180 @@ mod tests {
         assert!(envs.is_empty());
         assert_eq!(rest, &["vite".to_string(), "--port=4000".to_string()]);
     }
+
+    #[test]
+    fn test_process_manager_default_and_unknown_routes() {
+        let pm = ProcessManager::default();
+        assert!(!pm.is_process_running("missing"));
+        assert!(pm.get_process_uptime("missing").is_none());
+        assert!(pm.stop_process("missing").is_ok());
+        assert!(pm.stop_all_processes().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_start_process_rejects_empty_and_missing_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let pm = ProcessManager::new();
+
+        // Completely empty command
+        let err = pm
+            .start_process("empty", &[], dir.path(), "http://127.0.0.1:9", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Empty command"), "{err}");
+
+        // Env-only command with no executable
+        let err = pm
+            .start_process(
+                "env-only",
+                &["PORT=4000".to_string()],
+                dir.path(),
+                "http://127.0.0.1:9",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Empty command"), "{err}");
+
+        // Nonexistent executable
+        let err = pm
+            .start_process(
+                "bad-bin",
+                &["heisenberg-nonexistent-binary-xyz".to_string()],
+                dir.path(),
+                "http://127.0.0.1:9",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to start process"), "{err}");
+    }
+
+    #[test]
+    fn test_ensure_dependencies_installed_cases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // No package.json -> no-op
+        ProcessManager::ensure_dependencies_installed(dir.path(), &[]).unwrap();
+
+        // Existing node_modules -> no-op even with invalid package.json
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        std::fs::write(dir.path().join("package.json"), "{not-json").unwrap();
+        ProcessManager::ensure_dependencies_installed(dir.path(), &[]).unwrap();
+
+        // Missing node_modules + invalid package.json -> install fails cleanly
+        std::fs::remove_dir(dir.path().join("node_modules")).unwrap();
+        let err = ProcessManager::ensure_dependencies_installed(dir.path(), &[]).unwrap_err();
+        assert!(err.to_string().contains("npm install failed"), "{err}");
+
+        // Missing node_modules + valid empty package.json -> succeeds
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        ProcessManager::ensure_dependencies_installed(dir.path(), &[]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_spawn_command_enoexec_fallback_for_shebangless_script() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("no-shebang-shim");
+        std::fs::write(&script, "echo ran > ran.txt\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut child = spawn_command(script.to_str().unwrap(), &[], &[], dir.path()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ran.txt"))
+                .unwrap()
+                .trim(),
+            "ran"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_start_process_timeout_kills_child_and_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        let pm = ProcessManager::with_settings(&GlobalSettings {
+            health_check_interval: Duration::from_millis(30),
+            proxy_timeout: Duration::from_secs(1),
+            process_startup_timeout: Duration::from_millis(120),
+        });
+
+        let err = pm
+            .start_process(
+                "slow",
+                &["sleep".to_string(), "60".to_string()],
+                dir.path(),
+                &format!("http://127.0.0.1:{unused_port}"),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not start"), "{err}");
+        assert!(!pm.is_process_running("slow"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_start_process_lifecycle_env_uptime_and_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let pm = ProcessManager::with_settings(&GlobalSettings {
+            health_check_interval: Duration::from_millis(25),
+            proxy_timeout: Duration::from_secs(2),
+            process_startup_timeout: Duration::from_secs(3),
+        });
+
+        pm.start_process(
+            "web",
+            &[
+                "HEISENBERG_TEST_VAR=ok_value".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '%s' \"$HEISENBERG_TEST_VAR\" > env.txt; exec sleep 60".to_string(),
+            ],
+            dir.path(),
+            &format!("http://{addr}"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(pm.is_process_running("web"));
+        assert!(pm.get_process_uptime("web").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("env.txt")).unwrap(),
+            "ok_value"
+        );
+
+        pm.stop_process("web").unwrap();
+        assert!(!pm.is_process_running("web"));
+        assert!(pm.get_process_uptime("web").is_none());
+
+        server.abort();
+    }
 }

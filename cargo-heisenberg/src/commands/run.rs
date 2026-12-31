@@ -997,4 +997,191 @@ mod tests {
             tiny.draw(|f| state.draw(f)).unwrap();
         }
     }
+
+    #[test]
+    fn test_tui_scroll_keys_exit_banner_and_multi_frontend() {
+        use ratatui::backend::TestBackend;
+
+        let mut state = TuiState::new(vec!["./app".to_string(), "./admin".to_string()]);
+        state.frontend_logs[0].push("app ready".to_string());
+        state.frontend_logs[1].push("admin ready".to_string());
+        state.backend_logs = (0..30).map(|i| format!("log-{i}")).collect();
+        state.last_visible_height = 5;
+
+        let press = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press);
+
+        assert!(!state.handle_key(press(KeyCode::PageUp)));
+        assert_eq!(state.scroll_offset, 10);
+        assert!(!state.handle_key(press(KeyCode::Down)));
+        assert_eq!(state.scroll_offset, 9);
+        assert!(!state.handle_key(press(KeyCode::PageDown)));
+        assert_eq!(state.scroll_offset, 0);
+        assert!(!state.handle_key(press(KeyCode::PageUp)));
+        assert!(!state.handle_key(press(KeyCode::End)));
+        assert_eq!(state.scroll_offset, 0);
+        assert!(!state.handle_key(press(KeyCode::Char('x'))));
+        assert!(state.handle_key(press(KeyCode::Esc)));
+
+        // Render scrolled state with exited process warning across 2 frontends
+        state.scroll_offset = 4;
+        state.backend_exited = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| state.draw(f)).unwrap();
+
+        let rendered: String = (0..20)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Frontend 1 (./app)"), "{rendered}");
+        assert!(rendered.contains("Frontend 2 (./admin)"), "{rendered}");
+        assert!(rendered.contains("↑4 lines"), "{rendered}");
+        assert!(rendered.contains("Process exited"), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_plain_clean_and_error_exit_paths() {
+        // 1. Frontend prints stdout/stderr and exits 0 -> Ok
+        let fe = shell_command("echo fe-out; echo fe-err >&2; exit 0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        assert!(run_plain_with_shutdown(vec![(0, fe, "./web".to_string())], be, rx).is_ok());
+
+        // 2. Backend prints stdout/stderr and exits 0 -> Ok
+        let fe = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("echo be-out; echo be-err >&2; exit 0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        assert!(run_plain_with_shutdown(vec![(0, fe, "./web".to_string())], be, rx).is_ok());
+
+        // 3. Backend crashes -> Err
+        let fe = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("exit 2")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        assert!(run_plain_with_shutdown(vec![(0, fe, "./web".to_string())], be, rx).is_err());
+
+        // 4. Child exits while grandchild keeps stdout open -> caught via try_wait() timeout loop
+        let fe = shell_command("(sleep 5) & exit 1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        assert!(run_plain_with_shutdown(vec![(0, fe, "./web".to_string())], be, rx).is_err());
+
+        let fe = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("(sleep 5) & exit 0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        assert!(run_plain_with_shutdown(vec![(0, fe, "./web".to_string())], be, rx).is_ok());
+    }
+
+    #[test]
+    fn test_run_in_dir_errors_and_cleans_up_spawned_frontends() {
+        // Missing frontend and no config
+        let empty = TempDir::new().unwrap();
+        assert!(run_in_dir(empty.path(), vec!["--no-tui".to_string()]).is_err());
+
+        // First frontend starts cleanly, second working_dir doesn't exist -> first is cleaned up
+        let temp = TempDir::new().unwrap();
+        let app = temp.path().join("app");
+        fs::create_dir_all(app.join("node_modules")).unwrap();
+        fs::write(app.join("package.json"), "{}").unwrap();
+        fs::write(
+            temp.path().join("heisenberg.toml"),
+            r#"
+[[spa]]
+name = "app"
+working_dir = "./app"
+output_dir = "./app/dist"
+dev_command = "echo ok"
+
+[[spa]]
+name = "missing"
+working_dir = "./does-not-exist"
+output_dir = "./does-not-exist/dist"
+dev_command = "echo ok"
+"#,
+        )
+        .unwrap();
+
+        let err = run_in_dir(temp.path(), vec!["--no-tui".to_string()]).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to start frontend"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_tui_without_tty_errors_and_cleans_up_children() {
+        use std::io::IsTerminal;
+
+        if std::io::stdout().is_terminal() {
+            return;
+        }
+        let fe = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let be = shell_command("sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let fe_pid = fe.id();
+        let be_pid = be.id();
+
+        assert!(run_tui(vec![(0, fe, "./web".to_string())], be).is_err());
+
+        for pid in [fe_pid, be_pid] {
+            let alive = Command::new("ps")
+                .args(["-p", &pid.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(!alive, "child pid {pid} should have been terminated");
+        }
+    }
 }

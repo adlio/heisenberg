@@ -509,4 +509,86 @@ mod tests {
         assert_eq!(proxy1.target_url, "http://localhost:3000");
         assert_eq!(proxy2.target_url, "http://127.0.0.1:8080");
     }
+
+    #[tokio::test]
+    async fn test_proxy_request_buffered_and_head_and_ws_errors() {
+        use http_body_util::BodyExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let proxy = ProxyService::new(format!("http://{addr}"));
+        let resp = proxy
+            .proxy_request("/hello", Some("a=1"), &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"hello");
+
+        let head = proxy
+            .forward(
+                Method::HEAD,
+                "/hello",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(
+            head.headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
+
+        // Missing Sec-WebSocket-Key returns error
+        let ws_req = hyper::Request::builder()
+            .uri("/ws?token=1")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let err = proxy.proxy_websocket(ws_req).await.unwrap_err();
+        assert!(err.to_string().contains("Sec-WebSocket-Key"), "{err}");
+
+        // https:// target rewrites to wss:// and rejects invalid URLs cleanly
+        let https_proxy = ProxyService::new("https://example.com:8443/".to_string());
+        let ws_req = hyper::Request::builder()
+            .uri("/ws")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let ws_resp = https_proxy.proxy_websocket(ws_req).await.unwrap();
+        assert_eq!(ws_resp.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
+
+        let bad_proxy = ProxyService::new("not a valid url".to_string());
+        let ws_req = hyper::Request::builder()
+            .uri("/ws")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert!(bad_proxy.proxy_websocket(ws_req).await.is_err());
+
+        server.abort();
+    }
 }
