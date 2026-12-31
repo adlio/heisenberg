@@ -3,18 +3,22 @@
 /// TOML configuration structures
 pub mod toml_config;
 
-pub use toml_config::{HeisenbergConfig, SpaConfig};
+pub use toml_config::{BackendConfig, HeisenbergConfig, SpaConfig, SpaConfigOrArray};
 
 use std::path::PathBuf;
 
 /// Resolve output directory from heisenberg.toml or fallback to defaults
 pub fn resolve_output_dir(_name: Option<&str>) -> String {
-    let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("heisenberg.toml");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config_path = manifest_dir.join("heisenberg.toml");
 
     if let Ok(config) = HeisenbergConfig::from_file(&config_path) {
         let spas = config.spas();
         if let Some(spa) = spas.first() {
-            return spa.output_dir.to_string_lossy().to_string();
+            return spa
+                .resolved_output_dir(&manifest_dir)
+                .to_string_lossy()
+                .to_string();
         }
     }
 

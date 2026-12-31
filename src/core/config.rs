@@ -230,11 +230,11 @@ impl Heisenberg {
         let embed_dir = embedded_spa.build_path();
 
         // Try to load config from heisenberg.toml, then infer from directory
-        let (dev_proxy_url, dev_command, working_dir) = Self::discover_spa_config(&embed_dir);
+        let (dev_proxy_url, dev_command, working_dir) = Self::discover_spa_config(&embedded_spa);
 
         let route = SpaRouteConfig {
             pattern: pattern.to_string(),
-            embed_dir: embed_dir.clone(),
+            embed_dir,
             dev_proxy_url,
             dev_command,
             working_dir,
@@ -250,22 +250,53 @@ impl Heisenberg {
         }
     }
 
-    fn discover_spa_config(embed_dir: &Path) -> (String, Vec<String>, PathBuf) {
-        Self::discover_spa_config_in(Path::new("."), embed_dir)
+    fn discover_spa_config(embedded_spa: &crate::EmbeddedSpa) -> (String, Vec<String>, PathBuf) {
+        Self::discover_spa_config_in(Path::new("."), embedded_spa)
     }
 
-    fn discover_spa_config_in(base_dir: &Path, embed_dir: &Path) -> (String, Vec<String>, PathBuf) {
-        // 1. Try to load from heisenberg.toml, inferring whatever it leaves out
-        let config_path = base_dir.join("heisenberg.toml");
-        if config_path.exists() {
+    fn discover_spa_config_in(
+        base_dir: &Path,
+        embedded_spa: &crate::EmbeddedSpa,
+    ) -> (String, Vec<String>, PathBuf) {
+        let embed_dir = embedded_spa.build_path();
+
+        // 1. Try to locate heisenberg.toml (walking up to .git, or via EmbeddedSpa::config_dir)
+        let config_path = heisenberg_config::find_config_file(base_dir).or_else(|| {
+            let rel = embedded_spa.config_dir()?;
+            let candidate = base_dir.join(rel).join("heisenberg.toml");
+            candidate.is_file().then_some(candidate)
+        });
+
+        if let Some(config_path) = config_path {
+            let config_dir = config_path.parent().unwrap_or(base_dir);
             match crate::config::HeisenbergConfig::from_file(&config_path) {
                 Ok(config) => {
-                    if let Some(spa) = config
-                        .spas()
-                        .into_iter()
-                        .find(|spa| same_relative_path(&spa.output_dir, embed_dir))
-                    {
-                        return Self::resolve_spa_config_in(base_dir, spa);
+                    let matched_spa = embedded_spa
+                        .spa_name()
+                        .and_then(|name| config.find_spa(Some(name)))
+                        .or_else(|| {
+                            if embedded_spa.from_config {
+                                config.find_spa(None)
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            config.spas().into_iter().find(|spa| {
+                                let resolved = spa.resolved_output_dir(config_dir);
+                                heisenberg_config::same_relative_path(&resolved, &embed_dir)
+                                    || heisenberg_config::same_relative_path(
+                                        &heisenberg_config::rebase_relative_path(
+                                            base_dir,
+                                            &config_dir.join(&resolved),
+                                        ),
+                                        &embed_dir,
+                                    )
+                            })
+                        });
+
+                    if let Some(spa) = matched_spa {
+                        return Self::resolve_spa_config_in(base_dir, config_dir, spa);
                     }
                 }
                 Err(e) => eprintln!("⚠️  Ignoring heisenberg.toml: {}", e),
@@ -274,16 +305,16 @@ impl Heisenberg {
 
         // 2. Try to infer from directory structure
         let full_embed_dir = if embed_dir.is_absolute() {
-            embed_dir.to_path_buf()
+            embed_dir.clone()
         } else {
-            base_dir.join(embed_dir)
+            base_dir.join(&embed_dir)
         };
         if let Ok(inferred) = crate::utils::infer_from_build_dir(&full_embed_dir) {
             return (inferred.dev_url, inferred.dev_command, inferred.working_dir);
         }
 
         // 3. Fallback defaults
-        let working_dir = embed_dir.parent().unwrap_or(embed_dir).to_path_buf();
+        let working_dir = embed_dir.parent().unwrap_or(&embed_dir).to_path_buf();
         (
             "http://localhost:5173".to_string(),
             vec!["npm".to_string(), "run".to_string(), "dev".to_string()],
@@ -293,12 +324,13 @@ impl Heisenberg {
 
     fn resolve_spa_config_in(
         base_dir: &Path,
+        config_dir: &Path,
         spa: &crate::config::toml_config::SpaConfig,
     ) -> (String, Vec<String>, PathBuf) {
         let infer_dir = if spa.working_dir.is_absolute() {
             spa.working_dir.clone()
         } else {
-            base_dir.join(&spa.working_dir)
+            config_dir.join(&spa.working_dir)
         };
         let inferred = crate::utils::infer_from_working_dir(&infer_dir).ok();
 
@@ -320,7 +352,13 @@ impl Heisenberg {
             .or_else(|| inferred.map(|i| i.dev_command))
             .unwrap_or_else(|| vec!["npm".to_string(), "run".to_string(), "dev".to_string()]);
 
-        (dev_url, dev_command, spa.working_dir.clone())
+        let working_dir = if config_dir == base_dir || spa.working_dir.is_absolute() {
+            spa.working_dir.clone()
+        } else {
+            heisenberg_config::rebase_relative_path(base_dir, &infer_dir)
+        };
+
+        (dev_url, dev_command, working_dir)
     }
 
     /// Get the routes
@@ -400,17 +438,6 @@ impl Heisenberg {
         info!("Configuration validation successful");
         Ok(())
     }
-}
-
-/// Compare two paths while ignoring redundant leading `./` components
-fn same_relative_path(a: &Path, b: &Path) -> bool {
-    use std::path::Component;
-
-    fn strip_cur_dir(p: &Path) -> impl Iterator<Item = Component<'_>> {
-        p.components().filter(|c| !matches!(c, Component::CurDir))
-    }
-
-    strip_cur_dir(a).eq(strip_cur_dir(b))
 }
 
 /// Split a command string into argv tokens, honoring single and double quotes.
@@ -498,13 +525,13 @@ mod tests {
         let spa = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./nonexistent"),
-            output_dir: PathBuf::from("./nonexistent/dist"),
+            output_dir: Some(PathBuf::from("./nonexistent/dist")),
             dev_command: Some(r#"sh -c 'echo hello && vite --config "my config.js"'"#.to_string()),
             build_command: None,
             dev_server: Some("http://localhost:5173".to_string()),
         };
 
-        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), &spa);
+        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), dir.path(), &spa);
         assert_eq!(
             cmd,
             vec!["sh", "-c", r#"echo hello && vite --config "my config.js""#]
@@ -514,7 +541,7 @@ mod tests {
             dev_command: Some(r#"node .\scripts\dev.js --flag "a \"quoted\" arg""#.to_string()),
             ..spa.clone()
         };
-        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), &windows_spa);
+        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), dir.path(), &windows_spa);
         assert_eq!(
             cmd,
             vec!["node", r#".\scripts\dev.js"#, "--flag", r#"a "quoted" arg"#]
@@ -524,7 +551,7 @@ mod tests {
             dev_command: Some("   ".to_string()),
             ..spa
         };
-        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), &blank_spa);
+        let (_, cmd, _) = Heisenberg::resolve_spa_config_in(dir.path(), dir.path(), &blank_spa);
         assert_eq!(cmd, vec!["npm", "run", "dev"]);
     }
 
@@ -549,12 +576,89 @@ mod tests {
         )
         .unwrap();
 
-        let (url, cmd, working_dir) =
-            Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, working_dir) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         // vite.config.ts wins over package.json script port
         assert_eq!(url, "http://localhost:6173");
         assert_eq!(cmd, vec!["npm", "run", "start"]);
         assert_eq!(working_dir, PathBuf::from("./web"));
+    }
+
+    #[test]
+    fn omitted_output_dir_in_toml_matches_and_infers_dev_fields() {
+        let dir = TempDir::new().unwrap();
+        let web = dir.path().join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(
+            web.join("package.json"),
+            r#"{"scripts":{"dev":"vite --port 5199"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("heisenberg.toml"),
+            "[spa]\nworking_dir = \"./web\"\n",
+        )
+        .unwrap();
+
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, working_dir) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
+        assert_eq!(url, "http://localhost:5199");
+        assert_eq!(cmd, vec!["npm", "run", "dev"]);
+        assert_eq!(working_dir, PathBuf::from("./web"));
+    }
+
+    #[test]
+    fn ancestor_config_matches_by_identity_and_rebases_working_dir() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let ui = dir.path().join("ui");
+        let backend = dir.path().join("crates/api");
+        fs::create_dir_all(&ui).unwrap();
+        fs::create_dir_all(&backend).unwrap();
+        fs::write(
+            ui.join("package.json"),
+            r#"{"scripts":{"dev":"vite --port 5188"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("heisenberg.toml"),
+            r#"
+[[spa]]
+name = "ui"
+working_dir = "./ui"
+
+[[spa]]
+name = "admin"
+working_dir = "./admin"
+dev_server = "http://localhost:5189"
+"#,
+        )
+        .unwrap();
+
+        let spa = crate::EmbeddedSpa::with_config("../../ui/dist", Some("ui"), Some("../.."));
+        let (url, cmd, working_dir) = Heisenberg::discover_spa_config_in(&backend, &spa);
+        assert_eq!(url, "http://localhost:5188");
+        assert_eq!(cmd, vec!["npm", "run", "dev"]);
+        assert_eq!(working_dir, PathBuf::from("../../ui"));
+    }
+
+    #[test]
+    fn config_dir_hint_matches_single_spa_from_nested_backend_without_git() {
+        let dir = TempDir::new().unwrap();
+        let ui = dir.path().join("ui");
+        let api = dir.path().join("api");
+        fs::create_dir_all(&ui).unwrap();
+        fs::create_dir_all(&api).unwrap();
+        fs::write(
+            dir.path().join("heisenberg.toml"),
+            "[spa]\nworking_dir = \"./ui\"\ndev_server = \"http://localhost:6060\"\n",
+        )
+        .unwrap();
+
+        let spa = crate::EmbeddedSpa::with_config("../ui/dist", None, Some(".."));
+        let (url, _, working_dir) = Heisenberg::discover_spa_config_in(&api, &spa);
+        assert_eq!(url, "http://localhost:6060");
+        assert_eq!(working_dir, PathBuf::from("../ui"));
     }
 
     #[test]
@@ -570,7 +674,8 @@ mod tests {
         )
         .unwrap();
 
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:5173");
         assert_eq!(cmd, vec!["pnpm", "run", "dev"]);
     }
@@ -591,7 +696,8 @@ mod tests {
         )
         .unwrap();
 
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:7777");
         assert_eq!(cmd, vec!["pnpm", "dev", "--port", "7777"]);
     }
@@ -612,13 +718,14 @@ mod tests {
         )
         .unwrap();
 
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:5180");
         assert_eq!(cmd, vec!["pnpm", "dev"]);
 
         // Without package.json, falls back to 5173
         fs::remove_file(web.join("package.json")).unwrap();
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:5173");
         assert_eq!(cmd, vec!["pnpm", "dev"]);
     }
@@ -639,7 +746,8 @@ mod tests {
         )
         .unwrap();
 
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:9000");
         assert_eq!(cmd, vec!["npm", "run", "serve"]);
     }
@@ -653,8 +761,8 @@ mod tests {
         )
         .unwrap();
 
-        let (url, _, working_dir) =
-            Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, _, working_dir) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:4567");
         assert_eq!(working_dir, PathBuf::from("web"));
     }
@@ -686,8 +794,8 @@ output_dir = "./admin/dist"
         )
         .unwrap();
 
-        let (url, cmd, working_dir) =
-            Heisenberg::discover_spa_config_in(dir.path(), Path::new("./admin/dist"));
+        let spa = crate::EmbeddedSpa::new("./admin/dist", "");
+        let (url, cmd, working_dir) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:5174");
         assert_eq!(cmd, vec!["npm", "run", "dev"]);
         assert_eq!(working_dir, PathBuf::from("./admin"));
@@ -705,7 +813,8 @@ output_dir = "./admin/dist"
         .unwrap();
         fs::write(dir.path().join("heisenberg.toml"), "[spa").unwrap();
 
-        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), Path::new("./web/dist"));
+        let spa = crate::EmbeddedSpa::new("./web/dist", "");
+        let (url, cmd, _) = Heisenberg::discover_spa_config_in(dir.path(), &spa);
         assert_eq!(url, "http://localhost:4444");
         assert_eq!(cmd, vec!["npm", "run", "dev"]);
     }

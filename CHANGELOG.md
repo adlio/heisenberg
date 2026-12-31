@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support for non-root Rust backends (e.g. `api/` + `ui/` split repositories with no root `Cargo.toml`) and virtual Cargo workspaces (`[workspace]` without `[package]`), both zero-config via bounded discovery and explicitly via the new optional `[backend]` section (`working_dir`, `package`, `bin`) in `heisenberg.toml`.
+- `embed_spa!`, `Heisenberg::route`, and `cargo heisenberg` now walk up ancestor directories (bounded by `.git` and 16 levels) to find a repo-root `heisenberg.toml`, automatically rebasing relative frontend paths and allowing `cargo heisenberg run`/`build` to be invoked from subdirectories.
+- Bounded monorepo-safe discovery: skips all directory scanning when `heisenberg.toml` exists, limits zero-config scans to depth 1 (max 64 subdirectories, max 32 workspace members without invoking `cargo metadata`), and bails out early with copy-pasteable TOML snippets when layouts are ambiguous or exceed limits.
+- `cargo heisenberg init` now detects arbitrary frontend directory names, multi-SPA layouts, split-repo backends, and virtual Cargo workspaces while omitting inferred `output_dir`.
+
+### Changed
+
+- **Breaking**: `SpaConfig.output_dir` is now `Option<PathBuf>` and optional in `heisenberg.toml` (inferred from `working_dir` when omitted); `HeisenbergConfig` adds `pub backend: Option<BackendConfig>`.
+
 ### Internal
 
 - Added internal `heisenberg-config` workspace crate unifying `heisenberg.toml` parsing (including optional `[backend]` and optional `spa.output_dir`), `PackageManager` detection, path rebasing, and bounded monorepo-safe project discovery.
