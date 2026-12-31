@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking**: `HeisenbergService<S>` now implements `tower::Service<Request<axum::body::Body>>` directly, removing the `TypeId`/`Any` downcast workaround and buffered fallback path.
 - **Breaking**: `ProxyService::forward_stream` is now the public streaming request forwarding API.
 
+### Fixed
+
+- `cargo heisenberg run` now preserves a single `--` separator when forwarding arguments to your binary (e.g. `cargo heisenberg run --no-tui -- --port 8080` and `cargo heisenberg run -- --no-tui`), instead of having `clap` consume the first `--`.
+
 ### Removed
 
 - **Breaking**: Removed deprecated `StaticFileService` (`services::static_files`), broken `config::resolve_output_dir`, redundant buffered `ProxyService::proxy_request` / `proxy_request_with_body`, body-dropping `adapters::actix::serve_spa` (use `spa_handler`), and GET-only `adapters::rocket::serve_spa` / `FullUri` / `spa_root` / `spa_catchall` (use `spa_routes()`).

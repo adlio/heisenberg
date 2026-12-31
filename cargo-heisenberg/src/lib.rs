@@ -2,6 +2,7 @@
 //!
 //! This module exposes the core logic for testing purposes.
 
+pub mod cli;
 pub mod commands;
 
 // Re-export command functions for testing
