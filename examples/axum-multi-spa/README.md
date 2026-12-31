@@ -2,7 +2,7 @@
 
 Demonstrates serving multiple SPAs from a single Axum backend, featuring:
 
-- **Minimal config** - `heisenberg.toml` only needs `name` and `working_dir`; commands and output directories are inferred
+- **Minimal config** - `heisenberg.toml` only needs `name`, `working_dir`, and `output_dir`; dev/build commands and dev server ports are inferred
 - **Flexible mount points** - SPAs can be mounted at paths different from their directory names (e.g., `user-webapp/` mounted at `/`, `admin-webapp/` mounted at `/admin`)
 
 ## Prerequisites

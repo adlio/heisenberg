@@ -23,7 +23,7 @@ Add to your `Cargo.toml`:
 heisenberg = "0.7"
 axum = "0.7"
 tokio = { version = "1.35", features = ["full"] }
-rust-embed = "8.0"
+rust-embed = "8.6"
 ```
 
 Write your server:
@@ -130,6 +130,8 @@ let config = Heisenberg::new()
     .build();
 ```
 
+When mounting an SPA under a non-root prefix such as `/admin/*`, configure your frontend's base path to match (for example, `base: '/admin/'` in `vite.config.js`) so proxied asset URLs resolve under `/admin/`.
+
 ## Mode Detection
 
 | Command | Mode | Behavior |
@@ -142,7 +144,7 @@ let config = Heisenberg::new()
 
 Calling `.mode_override(mode)` on the built config takes precedence over `HEISENBERG_MODE`.
 
-With `HEISENBERG_MODE=proxy cargo run`, your program starts the dev servers itself and stops them when it exits normally or shuts down gracefully (see `heisenberg::shutdown_signal()`). It can't stop them if it is killed outright, such as by `kill -9`.
+With `HEISENBERG_MODE=proxy cargo run` and Axum (`HeisenbergLayer`), your program starts the dev servers itself and stops them when it exits normally or shuts down gracefully (see `heisenberg::shutdown_signal()`). It can't stop them if it is killed outright, such as by `kill -9`. Actix-web and Rocket do not auto-start dev servers; use `cargo heisenberg run` or start your dev server separately.
 
 ## Framework Support
 
