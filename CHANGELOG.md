@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking**: `SpaConfig.output_dir` is now `Option<PathBuf>` and optional in `heisenberg.toml` (inferred from `working_dir` when omitted); `HeisenbergConfig` adds `pub backend: Option<BackendConfig>`.
+- Simplified `examples/rocket-vue/heisenberg.toml` and `examples/rocket-multi-spa/heisenberg.toml` by omitting inferred `output_dir`, updated `README.md` for 0.8.0 layouts and single-`--` CLI usage, and added a 0.7 → 0.8 migration guide.
 
 ### Internal
 
