@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `vite.config.*` port detection now ignores commented-out `server`/`port` entries and also checks `.mts`, `.cjs`, and `.cts` config files.
 - `embed_spa!` now handles names and paths containing spaces, leading digits, Rust keywords, trailing slashes, or Windows backslashes without panicking or producing double slashes.
 - Fixed invalid 2-argument `embed_spa!` rustdoc example and `.spa()` typo in duplicate-route validation errors.
+- `ProcessManager`, `cargo heisenberg build`, and `cargo heisenberg run` now use the detected package manager (`pnpm`, `yarn`, `bun`, or `npm`) instead of hardcoding `npm`, skip auto-install when `package.json` is absent, execute build commands via the shell (supporting `&&`, quotes, and shebang-less `pnpm` shims), and reject empty `build_command` values.
+- `ProcessManager::start_process` now fails immediately when a dev server exits early (including on port conflicts), cleans up timed-out processes, supports leading `KEY=VALUE` environment prefixes, and handles shebang-less Unix shims (such as `pnpm` 10+).
+- `cargo heisenberg run --no-tui` now handles `SIGINT`/`SIGTERM` cleanly to terminate child process trees and returns a non-zero exit code when a child exits with an error.
+- Fixed TUI pane titles showing `././web` instead of `./web`, clamped backend log scrolling so `Home`/`PageUp` no longer blanks the pane, required `Ctrl+C` instead of bare `c` to exit, stopped capturing mouse events so terminal text selection works, and added RAII terminal/process cleanup on early errors (with unit tests covering Windows `KeyEventKind::Release` handling).
 
 ### Internal
 

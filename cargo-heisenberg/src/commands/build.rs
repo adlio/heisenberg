@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use heisenberg::config::SpaConfig;
-use heisenberg::utils::command;
+use heisenberg::utils::{shell_command, PackageManager};
 use std::path::Path;
 use std::process::Command;
 
@@ -44,36 +44,50 @@ pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Build a single SPA by installing dependencies and running the build command.
-fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
-    let working_dir = base_dir.join(&spa.working_dir);
-
-    // Check if node_modules exists, run npm install if not
-    let node_modules = working_dir.join("node_modules");
-    if !node_modules.exists() {
-        println!("📦 Installing dependencies...");
-        let install_status = command("npm")
-            .arg("install")
-            .current_dir(&working_dir)
-            .status()
-            .context("Failed to run npm install")?;
-
-        if !install_status.success() {
-            anyhow::bail!("npm install failed");
-        }
-    }
-
+/// Determine the optional install command and build command for a SPA.
+fn resolve_build_plan(spa: &SpaConfig, working_dir: &Path) -> Result<(Option<String>, String)> {
     let build_cmd = spa
         .build_command
         .clone()
-        .or_else(|| infer::infer_build_command(&working_dir))
-        .unwrap_or_else(|| "npm run build".to_string());
+        .or_else(|| infer::infer_build_command(working_dir))
+        .unwrap_or_else(|| PackageManager::detect(working_dir, None).run_script_command("build"));
+
+    if build_cmd.trim().is_empty() {
+        anyhow::bail!("Build command cannot be empty");
+    }
+
+    let pm = PackageManager::detect(working_dir, Some(&build_cmd));
+    let install_cmd = if !working_dir.join("node_modules").exists()
+        && working_dir.join("package.json").exists()
+    {
+        Some(pm.install_command())
+    } else {
+        None
+    };
+
+    Ok((install_cmd, build_cmd))
+}
+
+/// Build a single SPA by installing dependencies and running the build command.
+fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
+    let working_dir = base_dir.join(&spa.working_dir);
+    let (install_cmd, build_cmd) = resolve_build_plan(spa, &working_dir)?;
+
+    if let Some(install_cmd) = install_cmd {
+        println!("📦 Installing dependencies ({})...", install_cmd);
+        let install_status = shell_command(&install_cmd)
+            .current_dir(&working_dir)
+            .status()
+            .with_context(|| format!("Failed to run {}", install_cmd))?;
+
+        if !install_status.success() {
+            anyhow::bail!("{} failed", install_cmd);
+        }
+    }
 
     println!("🏗️  Building frontend: {}", build_cmd);
 
-    let parts: Vec<&str> = build_cmd.split_whitespace().collect();
-    let status = command(parts[0])
-        .args(&parts[1..])
+    let status = shell_command(&build_cmd)
         .current_dir(&working_dir)
         .status()
         .context("Failed to run build command")?;
@@ -239,6 +253,89 @@ mod tests {
 
         let result = build_spa(&config, temp.path());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_build_spa_supports_shell_syntax_and_quotes() {
+        let temp = TempDir::new().unwrap();
+        let web = temp.path().join("web");
+        fs::create_dir_all(web.join("node_modules")).unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+
+        let config = SpaConfig {
+            name: None,
+            working_dir: PathBuf::from("./web"),
+            output_dir: PathBuf::from("./web/dist"),
+            dev_command: None,
+            build_command: Some(r#"echo "step 1" > marker.txt && echo done"#.to_string()),
+            dev_server: None,
+        };
+
+        assert!(build_spa(&config, temp.path()).is_ok());
+        assert!(web.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn test_build_spa_rejects_empty_command() {
+        let temp = TempDir::new().unwrap();
+        let web = temp.path().join("web");
+        fs::create_dir_all(web.join("node_modules")).unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+
+        let config = SpaConfig {
+            name: None,
+            working_dir: PathBuf::from("./web"),
+            output_dir: PathBuf::from("./web/dist"),
+            dev_command: None,
+            build_command: Some("   ".to_string()),
+            dev_server: None,
+        };
+
+        assert!(build_spa(&config, temp.path()).is_err());
+    }
+
+    #[test]
+    fn test_resolve_build_plan_detects_package_manager_and_skips_missing_pkg_json() {
+        let temp = TempDir::new().unwrap();
+        let web = temp.path().join("web");
+        fs::create_dir_all(&web).unwrap();
+
+        // Without package.json, no install is scheduled
+        let spa = SpaConfig {
+            name: None,
+            working_dir: PathBuf::from("./web"),
+            output_dir: PathBuf::from("./web/dist"),
+            dev_command: None,
+            build_command: Some("echo ok".to_string()),
+            dev_server: None,
+        };
+        let (install, build) = resolve_build_plan(&spa, &web).unwrap();
+        assert_eq!(install, None);
+        assert_eq!(build, "echo ok");
+
+        // With pnpm-lock.yaml and package.json, both install and inferred build use pnpm
+        fs::write(
+            web.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        fs::write(web.join("pnpm-lock.yaml"), "").unwrap();
+        let inferred_spa = SpaConfig {
+            build_command: None,
+            ..spa.clone()
+        };
+        let (install, build) = resolve_build_plan(&inferred_spa, &web).unwrap();
+        assert_eq!(install.as_deref(), Some("pnpm install"));
+        assert_eq!(build, "pnpm run build");
+
+        // Explicit build_command overrides lockfile for install command too
+        let explicit_bun = SpaConfig {
+            build_command: Some("bun run build".to_string()),
+            ..spa
+        };
+        let (install, build) = resolve_build_plan(&explicit_bun, &web).unwrap();
+        assert_eq!(install.as_deref(), Some("bun install"));
+        assert_eq!(build, "bun run build");
     }
 
     #[test]
