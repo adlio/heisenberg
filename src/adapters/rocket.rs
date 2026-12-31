@@ -15,92 +15,12 @@ use rocket::data::{ByteUnit, Data};
 use rocket::http::{Method as RocketMethod, Status};
 use rocket::response::{Responder, Response};
 use rocket::route::{Handler, Outcome as RouteOutcome};
-use rocket::{
-    get,
-    request::{self, FromRequest, Request},
-    Route, State,
-};
+use rocket::{Request, Route};
 use std::io::Cursor;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
-
-/// Serve SPA content through Rocket with full URI support
-///
-/// This function handles both proxy and embed modes
-/// automatically based on the current mode detection. Preserves query parameters for
-/// Vite HMR and cache-busting.
-///
-/// # Arguments
-/// * `uri` - The full URI string including query parameters
-/// * `config` - Heisenberg configuration
-///
-/// # Returns
-/// * `Ok(RocketResponse)` - The response with SPA content or proxied content
-/// * `Err(rocket::http::Status)` - If serving fails
-///
-/// # Example
-/// ```rust,no_run
-/// use rocket::{get, routes, launch, request::{self, FromRequest, Request}};
-/// use heisenberg::{Heisenberg, adapters::rocket::{serve_spa, RocketResponse}};
-///
-/// // Request guard to capture full URI
-/// pub struct FullUri(String);
-///
-/// #[rocket::async_trait]
-/// impl<'r> FromRequest<'r> for FullUri {
-///     type Error = ();
-///     async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, ()> {
-///         let path = req.uri().path().as_str();
-///         let full = if let Some(query) = req.uri().query() {
-///             format!("{}?{}", path, query.as_str())
-///         } else {
-///             path.to_string()
-///         };
-///         request::Outcome::Success(FullUri(full))
-///     }
-/// }
-///
-/// #[get("/<_..>")]
-/// async fn spa_handler(uri: FullUri, config: &rocket::State<Heisenberg>) -> Result<RocketResponse, rocket::http::Status> {
-///     serve_spa(&uri.0, config).await
-/// }
-/// ```
-pub async fn serve_spa(
-    uri: &str,
-    config: &Heisenberg,
-) -> Result<RocketResponse, rocket::http::Status> {
-    // Accept paths with or without a leading slash
-    let uri = format!("/{}", uri.trim_start_matches('/'));
-    let (path, query) = split_uri(&uri);
-
-    let route_config = find_route(&config.routes, path).ok_or(Status::NotFound)?;
-
-    match config.mode() {
-        Mode::Proxy => {
-            let timeout = config.global_settings().proxy_timeout;
-            proxy_request(
-                hyper::Method::GET,
-                path,
-                query,
-                &HeaderMap::new(),
-                None,
-                route_config,
-                timeout,
-            )
-            .await
-        }
-        Mode::Embed => serve_embedded_asset(path, route_config).await,
-    }
-}
-
-fn split_uri(uri: &str) -> (&str, Option<&str>) {
-    match uri.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (uri, None),
-    }
-}
 
 /// Custom response type for Rocket
 pub struct RocketResponse {
@@ -195,17 +115,19 @@ async fn proxy_request(
     Ok(RocketResponse { inner: response })
 }
 
-/// Serve embedded asset from embed registry
+/// Serve embedded asset from embed registry with conditional `If-None-Match` support.
 async fn serve_embedded_asset(
     path: &str,
     route_config: &SpaRouteConfig,
+    if_none_match: Option<&str>,
 ) -> Result<RocketResponse, Status> {
     let stripped_path = strip_route_prefix(&route_config.pattern, path);
 
-    match crate::services::embed_registry::serve_embedded_asset(
+    match crate::services::embed_registry::serve_embedded_asset_conditional(
         &route_config.embed_dir.to_string_lossy(),
         stripped_path,
         route_config.fallback_file.as_deref(),
+        if_none_match,
     ) {
         Ok(hyper_response) => {
             let status = hyper_response.status();
@@ -237,42 +159,6 @@ async fn serve_embedded_asset(
     }
 }
 
-/// Request guard to capture full URI with query string
-pub struct FullUri(String);
-
-#[rocket::async_trait]
-impl<'r> FromRequest<'r> for FullUri {
-    type Error = ();
-
-    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
-        let path = req.uri().path().as_str();
-        let full = if let Some(query) = req.uri().query() {
-            format!("{}?{}", path, query.as_str())
-        } else {
-            path.to_string()
-        };
-        request::Outcome::Success(FullUri(full))
-    }
-}
-
-/// Pre-built route handler for SPA root (/)
-#[get("/", rank = 1)]
-pub async fn spa_root(
-    uri: FullUri,
-    config: &State<Heisenberg>,
-) -> Result<RocketResponse, rocket::http::Status> {
-    serve_spa(&uri.0, config).await
-}
-
-/// Pre-built route handler for SPA catchall (/<_..>)
-#[get("/<_..>", rank = 2)]
-pub async fn spa_catchall(
-    uri: FullUri,
-    config: &State<Heisenberg>,
-) -> Result<RocketResponse, rocket::http::Status> {
-    serve_spa(&uri.0, config).await
-}
-
 /// Rocket `Handler` that forwards all HTTP methods, headers, query strings,
 /// and streaming request bodies to the matching SPA route.
 #[derive(Clone)]
@@ -297,7 +183,8 @@ impl Handler for SpaHandler {
                 if !matches!(req.method(), RocketMethod::Get | RocketMethod::Head) {
                     return RouteOutcome::forward(data, Status::NotFound);
                 }
-                match serve_embedded_asset(path, route_config).await {
+                let if_none_match = req.headers().get_one("if-none-match");
+                match serve_embedded_asset(path, route_config, if_none_match).await {
                     Ok(resp) => RouteOutcome::from(req, resp),
                     Err(status) => RouteOutcome::error(status),
                 }
@@ -407,11 +294,10 @@ pub fn spa_routes() -> Vec<Route> {
         RocketMethod::Head,
         RocketMethod::Options,
     ];
-
     let mut routes = Vec::with_capacity(methods.len() * 2);
     for method in methods {
-        routes.push(Route::ranked(1, method, "/", SpaHandler));
-        routes.push(Route::ranked(2, method, "/<_..>", SpaHandler));
+        routes.push(Route::ranked(10, method, "/", SpaHandler));
+        routes.push(Route::ranked(11, method, "/<_..>", SpaHandler));
     }
     routes
 }

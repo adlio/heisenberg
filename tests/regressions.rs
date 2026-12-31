@@ -124,11 +124,11 @@ async fn proxy_reports_truncated_responses() {
             .await;
     });
 
-    let response = heisenberg::services::ProxyService::new(url)
-        .proxy_request("/", None, &HeaderMap::new())
+    let (_, _, upstream) = heisenberg::services::ProxyService::new(url)
+        .forward_stream(hyper::Method::GET, "/", None, &HeaderMap::new(), None)
         .await
         .unwrap();
-    assert_eq!(response.status(), 503);
+    assert!(upstream.bytes().await.is_err());
 }
 
 #[tokio::test]
@@ -823,6 +823,85 @@ mod actix {
             .unwrap();
         assert_eq!(second, "data: second\n\n");
     }
+
+    #[actix_web::test]
+    #[serial]
+    async fn proxy_streams_request_upload() {
+        use futures_util::StreamExt;
+
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
+
+        let first_arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+        let first_arrived_server = first_arrived.clone();
+
+        let upstream = Router::new().route(
+            "/upload",
+            any(move |req: Request<Body>| {
+                let first_arrived = first_arrived_server.clone();
+                async move {
+                    let mut stream = req.into_body().into_data_stream();
+                    let mut collected = Vec::new();
+                    if let Some(Ok(first)) = stream.next().await {
+                        collected.extend_from_slice(&first);
+                        first_arrived.notify_one();
+                    }
+                    while let Some(Ok(chunk)) = stream.next().await {
+                        collected.extend_from_slice(&chunk);
+                    }
+                    String::from_utf8(collected).unwrap()
+                }
+            }),
+        );
+        let dev_server = format!("http://{}", serve(upstream).await);
+
+        let config = Heisenberg::new()
+            .route("/*", spa())
+            .dev_server(&dev_server)
+            .build();
+        let actix_server = actix_web::HttpServer::new(move || {
+            App::new()
+                .app_data(web::Data::new(config.clone()))
+                .default_service(web::to(spa_handler))
+        })
+        .bind(("127.0.0.1", 0))
+        .unwrap();
+        let actix_addr = actix_server.addrs()[0];
+        let handle = actix_server.run();
+        let server_handle = handle.handle();
+        tokio::spawn(handle);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<hyper::body::Bytes, std::io::Error>>(4);
+        let upload_stream = futures_util::stream::unfold(rx, |mut r| async move {
+            r.recv().await.map(|item| (item, r))
+        });
+
+        let client = reqwest::Client::new();
+        let req_fut = client
+            .post(format!("http://{actix_addr}/upload"))
+            .body(reqwest::Body::wrap_stream(upload_stream))
+            .send();
+
+        let send_task = tokio::spawn(async move {
+            tx.send(Ok(hyper::body::Bytes::from("part-1-")))
+                .await
+                .unwrap();
+            // Only send part-2 AFTER upstream confirms receipt of part-1.
+            // If Actix buffered the whole request body, this would deadlock and time out!
+            tokio::time::timeout(Duration::from_secs(2), first_arrived.notified())
+                .await
+                .expect("upstream did not receive first chunk while upload was still open");
+            tx.send(Ok(hyper::body::Bytes::from("part-2")))
+                .await
+                .unwrap();
+        });
+
+        let resp = req_fut.await.unwrap();
+        send_task.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "part-1-part-2");
+
+        server_handle.stop(false).await;
+    }
 }
 
 #[cfg(feature = "rocket")]
@@ -1024,6 +1103,28 @@ mod rocket_adapter {
         let resp = client.get("/missing/index.html").dispatch().await;
         assert_eq!(resp.status().code, 404);
     }
+
+    #[tokio::test]
+    #[serial]
+    async fn embed_conditional_304() {
+        let _mode = EnvGuard::set("HEISENBERG_MODE", "embed");
+        register_assets();
+        let config = Heisenberg::new().route("/*", spa()).build();
+        let rocket = rocket::build().manage(config).mount("/", spa_routes());
+        let client = Client::untracked(rocket).await.unwrap();
+
+        let first = client.get("/").dispatch().await;
+        assert_eq!(first.status().code, 200);
+        let etag = first.headers().get_one("etag").unwrap().to_string();
+
+        let second = client
+            .get("/")
+            .header(rocket::http::Header::new("if-none-match", etag))
+            .dispatch()
+            .await;
+        assert_eq!(second.status().code, 304);
+        assert!(second.into_string().await.unwrap_or_default().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1043,89 +1144,37 @@ async fn process_manager_skips_spawn_when_autostart_disabled() {
 
 #[tokio::test]
 #[serial]
-async fn tower_proxy_custom_body_fallback_ws_error_and_missing_embed_dir() {
-    use http_body_util::{BodyExt, Full};
-    use hyper::body::Bytes;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+async fn tower_proxy_ws_error_and_missing_embed_dir() {
     let _mode = EnvGuard::set("HEISENBERG_MODE", "proxy");
     let _skip = EnvGuard::set("HEISENBERG_SKIP_DEV_SERVER", "1");
 
-    // Start a raw TCP server that serves /ok and truncates /truncated
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /truncated ") {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
-                        .await;
-                } else {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncustom!")
-                        .await;
-                }
-            });
-        }
-    });
-
-    let inner = tower::service_fn(|_req: Request<Full<Bytes>>| async {
+    let inner = tower::service_fn(|_req: Request<Body>| async {
         Ok::<_, std::convert::Infallible>(
-            Response::builder()
-                .status(404)
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
+            Response::builder().status(404).body(Body::empty()).unwrap(),
         )
     });
 
     let config = Heisenberg::new()
         .route("/*", spa())
-        .dev_server(&format!("http://{addr}"))
+        .dev_server("http://127.0.0.1:1")
         .build();
     let mut svc = HeisenbergLayer::new(config).layer(inner);
-
-    // Custom body type Full<Bytes> uses the non-axum::body::Body fallback path
-    let req = Request::builder()
-        .uri("/ok")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = svc.ready().await.unwrap().call(req).await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"custom!");
-
-    // Truncated body on fallback path returns 503 error page
-    let req = Request::builder()
-        .uri("/truncated")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = svc.ready().await.unwrap().call(req).await.unwrap();
-    assert_eq!(resp.status(), 503);
 
     // WebSocket upgrade missing Sec-WebSocket-Key returns 503
     let ws_req = Request::builder()
         .uri("/ws")
         .header("upgrade", "websocket")
         .header("connection", "Upgrade")
-        .body(Full::new(Bytes::new()))
+        .body(Body::empty())
         .unwrap();
     let resp = svc.ready().await.unwrap().call(ws_req).await.unwrap();
     assert_eq!(resp.status(), 503);
 
-    server.abort();
-
     // Embed mode with unregistered dir returns 404
     let _embed = EnvGuard::set("HEISENBERG_MODE", "embed");
-    let inner2 = tower::service_fn(|_req: Request<Full<Bytes>>| async {
+    let inner2 = tower::service_fn(|_req: Request<Body>| async {
         Ok::<_, std::convert::Infallible>(
-            Response::builder()
-                .status(404)
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
+            Response::builder().status(404).body(Body::empty()).unwrap(),
         )
     });
     let missing_cfg = Heisenberg::new()
@@ -1134,7 +1183,7 @@ async fn tower_proxy_custom_body_fallback_ws_error_and_missing_embed_dir() {
     let mut embed_svc = HeisenbergLayer::new(missing_cfg).layer(inner2);
     let req = Request::builder()
         .uri("/index.html")
-        .body(Full::new(Bytes::new()))
+        .body(Body::empty())
         .unwrap();
     let resp = embed_svc.ready().await.unwrap().call(req).await.unwrap();
     assert_eq!(resp.status(), 404);

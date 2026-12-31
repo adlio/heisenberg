@@ -262,3 +262,56 @@ fn test_build_works_in_split_repo_from_root_and_backend_subdir() {
         .success()
         .stdout(predicate::str::contains("Build complete"));
 }
+
+#[cfg(unix)]
+#[test]
+fn test_run_single_double_dash_forwards_app_args_to_binary() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir_all(temp_dir.path().join("src")).unwrap();
+    fs::create_dir_all(temp_dir.path().join("web/node_modules")).unwrap();
+    fs::write(temp_dir.path().join("web/package.json"), "{}").unwrap();
+    fs::write(
+        temp_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"arg-echo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("src/main.rs"),
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("APP_ARGS={}", args.join("|"));
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("heisenberg.toml"),
+        "[spa]\nworking_dir = \"./web\"\ndev_command = \"sleep 30\"\n",
+    )
+    .unwrap();
+
+    // Single `--` after `--no-tui` forwards `--port 8080` directly to the user's binary
+    cargo_heisenberg()
+        .args(["heisenberg", "run", "--no-tui", "--", "--port", "8080"])
+        .current_dir(temp_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("APP_ARGS=--port|8080"));
+
+    // `--no-tui` after `--` is forwarded to the user's binary alongside other flags
+    cargo_heisenberg()
+        .args([
+            "heisenberg",
+            "run",
+            "--no-tui",
+            "--quiet",
+            "--",
+            "--no-tui",
+            "--port",
+            "9090",
+        ])
+        .current_dir(temp_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("APP_ARGS=--no-tui|--port|9090"));
+}

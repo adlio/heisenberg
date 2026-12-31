@@ -4,10 +4,10 @@
 
 mod common;
 
-use actix_web::test;
+use actix_web::{test, web, App};
 use axum::{routing::get, Router};
 use common::EnvGuard;
-use heisenberg::{adapters::actix::serve_spa, EmbeddedSpa, Heisenberg};
+use heisenberg::{adapters::actix::spa_handler, EmbeddedSpa, Heisenberg};
 use serial_test::serial;
 use tokio::net::TcpListener;
 
@@ -20,6 +20,16 @@ fn register_test_assets() {
     });
 }
 
+async fn send(config: Heisenberg, uri: &str) -> actix_web::dev::ServiceResponse {
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(config))
+            .default_service(web::to(spa_handler)),
+    )
+    .await;
+    test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await
+}
+
 #[actix_web::test]
 #[serial]
 async fn test_actix_serve_spa_basic() {
@@ -28,10 +38,9 @@ async fn test_actix_serve_spa_basic() {
 
     let spa = EmbeddedSpa::new("./tests/fixtures/minimal-spa/dist", "");
     let config = Heisenberg::new().route("/*", spa).build();
-    let req = test::TestRequest::get().uri("/").to_http_request();
 
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
+    let resp = send(config, "/").await;
+    assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
 }
 
 #[actix_web::test]
@@ -43,13 +52,14 @@ async fn test_actix_path_matching() {
     let spa = EmbeddedSpa::new("./tests/fixtures/minimal-spa/dist", "");
     let config = Heisenberg::new().route("/*", spa).build();
 
-    let req = test::TestRequest::get().uri("/").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
-    let req = test::TestRequest::get().uri("/app/home").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
+    assert_eq!(
+        send(config.clone(), "/").await.status(),
+        actix_web::http::StatusCode::OK
+    );
+    assert_eq!(
+        send(config, "/app/home").await.status(),
+        actix_web::http::StatusCode::OK
+    );
 }
 
 #[actix_web::test]
@@ -62,24 +72,20 @@ async fn test_actix_prefix_pattern_matching() {
     let config = Heisenberg::new().route("/app/*", spa).build();
 
     // Should match paths under /app/
-    let req = test::TestRequest::get()
-        .uri("/app/dashboard")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
-    let req = test::TestRequest::get()
-        .uri("/app/users/123")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
+    assert_eq!(
+        send(config.clone(), "/app/dashboard").await.status(),
+        actix_web::http::StatusCode::OK
+    );
+    assert_eq!(
+        send(config.clone(), "/app/users/123").await.status(),
+        actix_web::http::StatusCode::OK
+    );
 
     // Should NOT match paths outside /app/
-    let req = test::TestRequest::get()
-        .uri("/other/path")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_err());
+    assert_eq!(
+        send(config, "/other/path").await.status(),
+        actix_web::http::StatusCode::NOT_FOUND
+    );
 }
 
 #[actix_web::test]
@@ -92,20 +98,20 @@ async fn test_actix_exact_pattern_matching() {
     let config = Heisenberg::new().route("/about", spa).build();
 
     // Should match exact path
-    let req = test::TestRequest::get().uri("/about").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
+    assert_eq!(
+        send(config.clone(), "/about").await.status(),
+        actix_web::http::StatusCode::OK
+    );
 
     // Should NOT match other paths
-    let req = test::TestRequest::get()
-        .uri("/about/team")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_err());
-
-    let req = test::TestRequest::get().uri("/").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_err());
+    assert_eq!(
+        send(config.clone(), "/about/team").await.status(),
+        actix_web::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(config, "/").await.status(),
+        actix_web::http::StatusCode::NOT_FOUND
+    );
 }
 
 #[actix_web::test]
@@ -122,16 +128,15 @@ async fn test_actix_multiple_routes() {
         .build();
 
     // /admin/* should match first
-    let req = test::TestRequest::get()
-        .uri("/admin/users")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
+    assert_eq!(
+        send(config.clone(), "/admin/users").await.status(),
+        actix_web::http::StatusCode::OK
+    );
     // Other paths should match the catchall
-    let req = test::TestRequest::get().uri("/dashboard").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
+    assert_eq!(
+        send(config, "/dashboard").await.status(),
+        actix_web::http::StatusCode::OK
+    );
 }
 
 // =============================================================================
@@ -172,11 +177,7 @@ async fn test_actix_proxy_forwards_requests() {
         .dev_server(&dev_url)
         .build();
 
-    let req = test::TestRequest::get().uri("/").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
-    let response = result.unwrap();
+    let response = send(config, "/").await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
 }
 
@@ -194,11 +195,7 @@ async fn test_actix_proxy_forwards_nested_paths() {
         .dev_server(&dev_url)
         .build();
 
-    let req = test::TestRequest::get().uri("/page").to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
-    let response = result.unwrap();
+    let response = send(config, "/page").await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
 }
 
@@ -216,13 +213,7 @@ async fn test_actix_proxy_preserves_content_type() {
         .dev_server(&dev_url)
         .build();
 
-    let req = test::TestRequest::get()
-        .uri("/assets/style.css")
-        .to_http_request();
-    let result = serve_spa(&req, &config).await;
-    assert!(result.is_ok());
-
-    let response = result.unwrap();
+    let response = send(config, "/assets/style.css").await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
 
     let content_type = response
@@ -244,9 +235,6 @@ async fn test_actix_proxy_returns_error_when_dev_server_down() {
         .dev_server("http://localhost:59999") // Non-existent server
         .build();
 
-    let req = test::TestRequest::get().uri("/").to_http_request();
-    let result = serve_spa(&req, &config).await;
-
-    // Should return an error when dev server is unreachable
-    assert!(result.is_err());
+    let response = send(config, "/").await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::BAD_GATEWAY);
 }
