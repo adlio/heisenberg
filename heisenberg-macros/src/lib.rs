@@ -15,7 +15,7 @@ pub fn embed_spa(input: TokenStream) -> TokenStream {
         ("__default".to_string(), find_output_dir_from_config(None))
     } else {
         let arg = input_str.trim_matches('"');
-        if arg.contains('/') {
+        if arg.contains(['/', '\\']) {
             // Path mode: infer everything from scanning the directory
             let identifier = derive_name_from_path(arg);
             let output_dir = infer_output_dir_from_path(arg);
@@ -106,7 +106,7 @@ fn infer_output_dir_from_path(path: &str) -> String {
     // If path points to a working directory (has package.json), find output subdir
     if full_path.join("package.json").exists() {
         let output_subdir = find_output_subdir(&full_path);
-        return format!("{}/{}", path, output_subdir);
+        return format!("{}/{}", path.trim_end_matches(['/', '\\']), output_subdir);
     }
 
     // Otherwise assume path is already the output directory
@@ -179,19 +179,32 @@ fn find_matching_spa(config: &toml::Value, spa_name: Option<&str>) -> Option<Str
     None
 }
 
+fn sanitize_identifier(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+
+    if cleaned.is_empty() {
+        "spa".to_string()
+    } else if syn::parse_str::<Ident>(&cleaned).is_err() {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
 fn sanitize_name(name: &str) -> String {
-    name.replace(['-', '.'], "_")
+    sanitize_identifier(name)
 }
 
 fn derive_name_from_path(path: &str) -> String {
     // Sanitize entire path to create a unique identifier
     // "./admin-webapp" -> "admin_webapp"
     // "./frontend/admin" -> "frontend_admin"
-    path.chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_string()
+    sanitize_identifier(path)
 }
 
 #[cfg(test)]
@@ -204,11 +217,25 @@ mod tests {
     #[test]
     fn test_sanitize_name() {
         assert_eq!(sanitize_name("my-app.v2"), "my_app_v2");
+        for name in ["my app", "123", "123-app", "---", "", "type", "match"] {
+            let id = sanitize_name(name);
+            assert!(
+                syn::parse_str::<Ident>(&id).is_ok(),
+                "not a valid Ident for {name:?}: {id:?}"
+            );
+        }
     }
 
     #[test]
     fn test_derive_name_from_path() {
         assert_eq!(derive_name_from_path("./my-app/dist"), "my_app_dist");
+        for path in ["./123/dist", "./my web/dist", "./", "/", "./type"] {
+            let id = derive_name_from_path(path);
+            assert!(
+                syn::parse_str::<Ident>(&id).is_ok(),
+                "not a valid Ident for {path:?}: {id:?}"
+            );
+        }
     }
 
     mod find_matching_spa_tests {
@@ -395,6 +422,18 @@ mod tests {
 
             let _guard = EnvGuard::new("CARGO_MANIFEST_DIR", temp_dir.path().to_str().unwrap());
             find_output_dir_from_config(Some("nonexistent"));
+        }
+
+        #[test]
+        fn infer_output_dir_from_path_trims_trailing_slash() {
+            let _lock = acquire_lock();
+            let temp_dir = TempDir::new().unwrap();
+            let web = temp_dir.path().join("web");
+            fs::create_dir_all(web.join("dist")).unwrap();
+            fs::write(web.join("package.json"), "{}").unwrap();
+
+            let _guard = EnvGuard::new("CARGO_MANIFEST_DIR", temp_dir.path().to_str().unwrap());
+            assert_eq!(infer_output_dir_from_path("./web/"), "./web/dist");
         }
     }
 }

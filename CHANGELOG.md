@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Automatic package manager detection (`pnpm`, `yarn`, `bun`, `npm`) from lockfiles and `packageManager` in `package.json` (`utils::PackageManager`) when inferring dev commands.
+
 ### Fixed
 
 - The HTTP proxy now streams responses (Axum, Actix, and Rocket) and request uploads (Axum and Rocket) instead of buffering whole bodies, allowing Server-Sent Events and large transfers to work.
@@ -19,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Missing static assets (e.g. stale `.js`/`.css`/image files) now return `404` instead of falling back to `200 index.html`, while client-side routes (including dotted paths like `/users/jane.doe`) still fall back to `index.html`.
 - Embedded assets now include `ETag` and `Cache-Control` headers (`no-cache` for HTML/fallback, `public, max-age=3600` for other assets) and respond with `304 Not Modified` on matching `If-None-Match` (Axum and Actix).
 - Non-GET/HEAD requests in embed mode no longer return `200 index.html` (Axum and Actix).
+- `Heisenberg::route` now matches `output_dir` entries in `heisenberg.toml` regardless of leading `./` (`web/dist` matches `./web/dist`), honors quoted arguments in `dev_command`, and ignores blank `dev_command` values.
+- `vite.config.*` port detection now ignores commented-out `server`/`port` entries and also checks `.mts`, `.cjs`, and `.cts` config files.
+- `embed_spa!` now handles names and paths containing spaces, leading digits, Rust keywords, trailing slashes, or Windows backslashes without panicking or producing double slashes.
+- Fixed invalid 2-argument `embed_spa!` rustdoc example and `.spa()` typo in duplicate-route validation errors.
 
 ### Internal
 
