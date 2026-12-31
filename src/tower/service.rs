@@ -5,8 +5,8 @@ use crate::core::mode::Mode;
 use crate::core::router::{strip_route_prefix, Router};
 use crate::services::process::ProcessManager;
 use crate::services::proxy::ProxyService;
+use axum::body::Body;
 use http_body_util::BodyExt;
-use hyper::body::Bytes;
 use hyper::{Request, Response};
 use std::collections::HashMap;
 use std::future::Future;
@@ -61,17 +61,14 @@ impl<S> HeisenbergService<S> {
     }
 }
 
-impl<S, B> Service<Request<B>> for HeisenbergService<S>
+impl<S> Service<Request<Body>> for HeisenbergService<S>
 where
-    S: Service<Request<B>> + Clone + Send + 'static,
-    S::Response: Into<Response<B>> + Send + 'static,
+    S: Service<Request<Body>> + Clone + Send + 'static,
+    S::Response: Into<Response<Body>> + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Send + Sync + 'static,
-    B: hyper::body::Body + From<Bytes> + Send + 'static,
-    B::Data: Send,
-    B::Error: std::error::Error + Send + Sync,
 {
-    type Response = Response<B>;
+    type Response = Response<Body>;
     type Error = S::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -79,7 +76,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<B>) -> Self::Future {
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
         // Call the instance that poll_ready() prepared; a fresh clone isn't ready
         let clone = self.inner.clone();
         let mut inner_service = std::mem::replace(&mut self.inner, clone);
@@ -135,17 +132,17 @@ where
                                     Ok(response) => {
                                         let (parts, body) = response.into_parts();
                                         let bytes = body.collect().await.unwrap().to_bytes();
-                                        return Ok(Response::from_parts(parts, B::from(bytes)));
+                                        return Ok(Response::from_parts(parts, Body::from(bytes)));
                                     }
                                     Err(e) => {
                                         #[cfg(feature = "logging")]
                                         debug!(error = %e, "WebSocket proxy failed");
                                         return Ok(Response::builder()
                                             .status(503)
-                                            .body(B::from(Bytes::from(format!(
+                                            .body(Body::from(format!(
                                                 "WebSocket proxy error: {}",
                                                 e
-                                            ))))
+                                            )))
                                             .unwrap());
                                     }
                                 }
@@ -164,7 +161,7 @@ where
                             let req_body = body_to_reqwest(body);
                             match proxy
                                 .forward_stream(
-                                    parts.method.clone(),
+                                    parts.method,
                                     &path,
                                     query.as_deref(),
                                     &headers,
@@ -172,38 +169,12 @@ where
                                 )
                                 .await
                             {
-                                Ok((status, mut response_headers, upstream)) => {
-                                    if std::any::TypeId::of::<B>()
-                                        == std::any::TypeId::of::<axum::body::Body>()
-                                    {
-                                        let stream_body =
-                                            axum::body::Body::from_stream(upstream.bytes_stream());
-                                        let boxed: Box<dyn std::any::Any> = Box::new(stream_body);
-                                        let body = *boxed.downcast::<B>().expect("TypeId matched");
-                                        let mut response = Response::new(body);
-                                        *response.status_mut() = status;
-                                        *response.headers_mut() = response_headers;
-                                        return Ok(response);
-                                    }
-
-                                    // Fallback for custom non-Axum body types that only implement From<Bytes>
-                                    if parts.method != hyper::Method::HEAD {
-                                        response_headers.remove(hyper::header::CONTENT_LENGTH);
-                                    }
-                                    match upstream.bytes().await {
-                                        Ok(bytes) => {
-                                            let mut response = Response::new(B::from(bytes));
-                                            *response.status_mut() = status;
-                                            *response.headers_mut() = response_headers;
-                                            return Ok(response);
-                                        }
-                                        Err(e) => {
-                                            let err_resp = proxy.error_page_response(&e);
-                                            let (parts, body) = err_resp.into_parts();
-                                            let bytes = body.collect().await.unwrap().to_bytes();
-                                            return Ok(Response::from_parts(parts, B::from(bytes)));
-                                        }
-                                    }
+                                Ok((status, response_headers, upstream)) => {
+                                    let mut response =
+                                        Response::new(Body::from_stream(upstream.bytes_stream()));
+                                    *response.status_mut() = status;
+                                    *response.headers_mut() = response_headers;
+                                    return Ok(response);
                                 }
                                 Err(e) => {
                                     #[cfg(feature = "logging")]
@@ -211,7 +182,7 @@ where
                                     let err_resp = proxy.error_page_response(&e);
                                     let (parts, body) = err_resp.into_parts();
                                     let bytes = body.collect().await.unwrap().to_bytes();
-                                    return Ok(Response::from_parts(parts, B::from(bytes)));
+                                    return Ok(Response::from_parts(parts, Body::from(bytes)));
                                 }
                             }
                         }
@@ -239,17 +210,17 @@ where
                             Ok(response) => {
                                 let (parts, body) = response.into_parts();
                                 let bytes = body.collect().await.unwrap().to_bytes();
-                                return Ok(Response::from_parts(parts, B::from(bytes)));
+                                return Ok(Response::from_parts(parts, Body::from(bytes)));
                             }
                             Err(e) => {
                                 #[cfg(feature = "logging")]
                                 debug!(error = %e, "Embedded asset not found");
                                 return Ok(Response::builder()
                                     .status(404)
-                                    .body(B::from(Bytes::from(format!(
+                                    .body(Body::from(format!(
                                         "Asset not found (embed mode requires embed_spa! macro): {}",
                                         e
-                                    ))))
+                                    )))
                                     .unwrap());
                             }
                         }
@@ -266,14 +237,9 @@ where
     }
 }
 
-/// Stream any `hyper::body::Body` into `reqwest::Body` without buffering it in memory.
-fn body_to_reqwest<B>(body: B) -> Option<reqwest::Body>
-where
-    B: hyper::body::Body + Send + 'static,
-    B::Data: Send,
-    B::Error: std::error::Error + Send + Sync,
-{
-    use hyper::body::Buf;
+/// Stream an `axum::body::Body` into `reqwest::Body` without buffering it in memory.
+fn body_to_reqwest(body: Body) -> Option<reqwest::Body> {
+    use hyper::body::Body as HttpBody;
 
     if body.size_hint().exact() == Some(0) {
         return None;
@@ -283,8 +249,7 @@ where
         loop {
             match body.as_mut().frame().await {
                 Some(Ok(frame)) => {
-                    if let Ok(mut data) = frame.into_data() {
-                        let bytes = data.copy_to_bytes(data.remaining());
+                    if let Ok(bytes) = frame.into_data() {
                         if !bytes.is_empty() {
                             return Some((Ok(bytes), body));
                         }
