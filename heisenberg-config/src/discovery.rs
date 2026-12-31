@@ -46,10 +46,23 @@ pub fn is_ignored_dir(name: &str) -> bool {
     name.starts_with('.') || IGNORED_DIRS.contains(&name)
 }
 
+/// Resolve a starting directory to an absolute, lexically normalized path so
+/// ancestor walks work even when called with relative paths like `.`.
+fn resolve_start_dir(start_dir: &Path) -> PathBuf {
+    if start_dir.is_absolute() {
+        normalize_lexical(start_dir)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical(&cwd.join(start_dir))
+    } else {
+        normalize_lexical(start_dir)
+    }
+}
+
 /// Locate the repository root by walking up from `start_dir` for `.git` (file or directory),
 /// bounded by [`MAX_ANCESTOR_DEPTH`].
 pub fn find_repo_root(start_dir: &Path) -> Option<PathBuf> {
-    let mut current = start_dir;
+    let resolved = resolve_start_dir(start_dir);
+    let mut current = resolved.as_path();
     for _ in 0..=MAX_ANCESTOR_DEPTH {
         if current.join(".git").exists() {
             return Some(current.to_path_buf());
@@ -65,7 +78,8 @@ pub fn find_repo_root(start_dir: &Path) -> Option<PathBuf> {
 /// Walk up from `start_dir` looking for `heisenberg.toml`, stopping after checking the `.git`
 /// repo root or after [`MAX_ANCESTOR_DEPTH`] parent levels.
 pub fn find_config_file(start_dir: &Path) -> Option<PathBuf> {
-    let mut current = start_dir;
+    let resolved = resolve_start_dir(start_dir);
+    let mut current = resolved.as_path();
     for _ in 0..=MAX_ANCESTOR_DEPTH {
         let candidate = current.join("heisenberg.toml");
         if candidate.is_file() {
@@ -102,7 +116,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
-                } else if !out.is_absolute() {
+                } else if !out.is_absolute() && !out.has_root() {
                     out.push(comp);
                 }
             }
@@ -123,9 +137,9 @@ pub fn rebase_relative_path(from_dir: &Path, target: &Path) -> PathBuf {
     let from_comps: Vec<Component<'_>> = from.components().collect();
     let to_comps: Vec<Component<'_>> = to.components().collect();
 
-    // If prefixes/roots differ (e.g., different drives on Windows, or one absolute and one relative),
+    // If prefixes/roots differ (e.g., different drives on Windows, or one rooted and one relative),
     // return normalized `to` directly.
-    if from.is_absolute() != to.is_absolute() {
+    if from.is_absolute() != to.is_absolute() || from.has_root() != to.has_root() {
         return to;
     }
     if let (Some(Component::Prefix(p1)), Some(Component::Prefix(p2))) =
@@ -947,10 +961,147 @@ mod tests {
             DiscoveryOutcome::NotFound
         );
 
-        // Mixed absolute/relative rebase returns normalized target
+        // Mixed rooted/relative rebase returns normalized target (cross-platform separator)
         assert_eq!(
             rebase_relative_path(Path::new("/repo/api"), Path::new("ui/./dist")),
-            PathBuf::from("ui/dist")
+            PathBuf::from("ui").join("dist")
         );
+    }
+
+    #[test]
+    fn discovery_covers_target_deps_relative_normalization_and_error_paths() {
+        // normalize_lexical with .. collapsing and leading ..
+        assert_eq!(
+            rebase_relative_path(Path::new("a/b/../c"), Path::new("../d/./e")),
+            PathBuf::from("..")
+                .join("..")
+                .join("..")
+                .join("d")
+                .join("e")
+        );
+        assert_eq!(normalize_lexical(Path::new("/a/../..")), PathBuf::from("/"));
+
+        // Target-specific heisenberg dependency in virtual workspace
+        let ws = TempDir::new().unwrap();
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"./*\", \"crates/missing\"]\nexclude = [\"excluded\"]\n",
+        )
+        .unwrap();
+        // Ignored dir and plain file in workspace root
+        fs::create_dir(ws.path().join("target")).unwrap();
+        fs::write(ws.path().join("README.md"), "").unwrap();
+        fs::create_dir(ws.path().join("excluded")).unwrap();
+        fs::write(
+            ws.path().join("excluded/Cargo.toml"),
+            "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\n[dependencies]\nheisenberg = \"0.7\"\n",
+        )
+        .unwrap();
+        fs::create_dir(ws.path().join("srv")).unwrap();
+        fs::write(
+            ws.path().join("srv/Cargo.toml"),
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.dependencies]\nheisenberg = \"0.7\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            discover_backend(ws.path()),
+            DiscoveryOutcome::Found(BackendTarget {
+                working_dir: ws.path().to_path_buf(),
+                package: Some("srv".to_string()),
+                bin: None,
+            })
+        );
+
+        // Empty virtual workspace (no members array) -> NotFound
+        let empty_ws = TempDir::new().unwrap();
+        fs::write(empty_ws.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(
+            discover_backend(empty_ws.path()),
+            DiscoveryOutcome::NotFound
+        );
+
+        // Malformed root Cargo.toml or table without [package]/[workspace] -> defaults to root
+        let odd = TempDir::new().unwrap();
+        fs::write(odd.path().join("Cargo.toml"), "[[[invalid").unwrap();
+        assert_eq!(
+            discover_backend(odd.path()),
+            DiscoveryOutcome::Found(BackendTarget {
+                working_dir: odd.path().to_path_buf(),
+                package: None,
+                bin: None,
+            })
+        );
+        fs::write(
+            odd.path().join("Cargo.toml"),
+            "[profile.release]\nlto = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            discover_backend(odd.path()),
+            DiscoveryOutcome::Found(BackendTarget {
+                working_dir: odd.path().to_path_buf(),
+                package: None,
+                bin: None,
+            })
+        );
+
+        // Nonexistent directory returns NotFound / empty
+        let missing = ws.path().join("does-not-exist");
+        assert_eq!(discover_backend(&missing), DiscoveryOutcome::NotFound);
+        assert_eq!(discover_spa_dir(&missing), DiscoveryOutcome::NotFound);
+        assert_eq!(discover_all_spa_dirs(&missing), Ok(Vec::new()));
+
+        // Split repo with plain files, ignored dirs, and multiple non-heisenberg crates -> Ambiguous
+        let multi = TempDir::new().unwrap();
+        fs::write(multi.path().join("notes.txt"), "").unwrap();
+        fs::create_dir(multi.path().join("node_modules")).unwrap();
+        for name in ["crate_a", "crate_b"] {
+            fs::create_dir(multi.path().join(name)).unwrap();
+            fs::write(
+                multi.path().join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            discover_backend(multi.path()),
+            DiscoveryOutcome::Ambiguous(vec!["./crate_a".to_string(), "./crate_b".to_string()])
+        );
+        assert_eq!(discover_spa_dir(multi.path()), DiscoveryOutcome::NotFound);
+        assert_eq!(discover_all_spa_dirs(multi.path()), Ok(Vec::new()));
+
+        // Sibling discovery: frontend fast-path, no-sibling NotFound, and cap exceeded
+        let sib = TempDir::new().unwrap();
+        fs::create_dir(sib.path().join(".git")).unwrap();
+        let api = sib.path().join("api");
+        fs::create_dir_all(api.join("frontend")).unwrap();
+        fs::write(api.join("frontend/package.json"), "{}").unwrap();
+        assert_eq!(
+            discover_sibling_spa_dir(&api),
+            DiscoveryOutcome::Found(PathBuf::from("./frontend"))
+        );
+
+        fs::remove_dir_all(api.join("frontend")).unwrap();
+        fs::write(sib.path().join("README.md"), "").unwrap();
+        assert_eq!(discover_sibling_spa_dir(&api), DiscoveryOutcome::NotFound);
+
+        for i in 0..=MAX_SUBDIR_SCAN {
+            fs::create_dir(sib.path().join(format!("dir_{i:03}"))).unwrap();
+        }
+        assert_eq!(
+            discover_sibling_spa_dir(&api),
+            DiscoveryOutcome::LimitExceeded {
+                limit: MAX_SUBDIR_SCAN
+            }
+        );
+
+        // Ancestor walk stops cleanly at MAX_ANCESTOR_DEPTH when no .git exists
+        let deep_root = TempDir::new().unwrap();
+        let mut deep = deep_root.path().to_path_buf();
+        for i in 0..=(MAX_ANCESTOR_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(find_config_file(&deep), None);
     }
 }
