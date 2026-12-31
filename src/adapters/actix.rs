@@ -82,34 +82,21 @@ async fn proxy_request(
 
     let proxy = ProxyService::shared(&route_config.dev_proxy_url, timeout);
 
-    // Determine whether the incoming request carries a body without buffering it.
-    let has_body_headers = req.headers().contains_key("transfer-encoding")
+    // Stream the payload whenever body headers are present or the method may carry a body
+    let has_body = req.headers().contains_key("transfer-encoding")
         || req
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim() != "0");
-
-    // In Actix unit tests (`TestRequest::set_payload`), Content-Length may not be set
-    // automatically on non-GET methods; peek the first chunk only when headers don't already
-    // tell us whether a body is present.
-    let first_chunk = if has_body_headers
-        || matches!(
+            .is_some_and(|v| v.trim() != "0")
+        || !matches!(
             *req.method(),
             actix_web::http::Method::GET
                 | actix_web::http::Method::HEAD
                 | actix_web::http::Method::OPTIONS
-        ) {
-        None
-    } else {
-        match payload.next().await {
-            Some(Ok(chunk)) if !chunk.is_empty() => Some(chunk),
-            Some(Err(err)) => return Err(actix_web::error::ErrorBadRequest(err)),
-            _ => None,
-        }
-    };
+        );
 
-    let (status, response_headers, upstream) = if !has_body_headers && first_chunk.is_none() {
+    let (status, response_headers, upstream) = if !has_body {
         proxy
             .forward_stream(method, req.path(), req.uri().query(), &headers, None)
             .await
@@ -123,19 +110,14 @@ async fn proxy_request(
         let req_body = Some(reqwest::Body::wrap_stream(body_stream));
 
         let pump = async move {
-            if let Some(chunk) = first_chunk {
-                if tx.send(Ok(chunk)).await.is_err() {
-                    return;
-                }
-            }
             while let Some(item) = payload.next().await {
                 match item {
-                    Ok(chunk) if chunk.is_empty() => continue,
-                    Ok(chunk) => {
+                    Ok(chunk) if !chunk.is_empty() => {
                         if tx.send(Ok(chunk)).await.is_err() {
                             break;
                         }
                     }
+                    Ok(_) => {}
                     Err(err) => {
                         let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
                         break;
