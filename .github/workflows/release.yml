@@ -31,8 +31,11 @@ jobs:
           # Check workspace and internal crate versions match the tag
           for spec in \
             "Cargo.toml:^version = \"${version_re}\"$" \
+            "Cargo.toml:^heisenberg-config = \{ path = \"heisenberg-config\", version = \"${version_re}\" \}$" \
             "Cargo.toml:^heisenberg-macros = \{ path = \"heisenberg-macros\", version = \"${version_re}\" \}$" \
-            "cargo-heisenberg/Cargo.toml:^heisenberg = \{ path = \"\.\.\", version = \"${version_re}\" \}$"
+            "heisenberg-macros/Cargo.toml:^heisenberg-config = \{ path = \"\.\./heisenberg-config\", version = \"${version_re}\" \}$" \
+            "cargo-heisenberg/Cargo.toml:^heisenberg = \{ path = \"\.\.\", version = \"${version_re}\" \}$" \
+            "cargo-heisenberg/Cargo.toml:^heisenberg-config = \{ path = \"\.\./heisenberg-config\", version = \"${version_re}\" \}$"
           do
             file="${spec%%:*}"
             pattern="${spec#*:}"
@@ -73,15 +76,16 @@ jobs:
       - name: Publish crates to crates.io
         run: |
           # Publish in dependency order:
-          #   heisenberg-macros (no internal deps)
-          #   heisenberg        (depends on heisenberg-macros)
+          #   heisenberg-config (no internal deps)
+          #   heisenberg-macros (depends on heisenberg-config)
+          #   heisenberg        (depends on heisenberg-config, heisenberg-macros)
           #   cargo-heisenberg  (depends on heisenberg)
           #
           # We tolerate the case where a crate version was already published
           # (e.g. a previous run got partway through and we're re-running),
           # but any other failure aborts the job loudly.
           set -euo pipefail
-          crates=(heisenberg-macros heisenberg cargo-heisenberg)
+          crates=(heisenberg-config heisenberg-macros heisenberg cargo-heisenberg)
           last_idx=$(( ${#crates[@]} - 1 ))
           for i in "${!crates[@]}"; do
             crate="${crates[$i]}"

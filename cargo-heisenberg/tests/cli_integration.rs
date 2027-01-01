@@ -171,6 +171,98 @@ fn test_malformed_config_is_reported() {
         .stderr(predicate::str::contains("Failed to parse config"));
 }
 
+#[test]
+fn test_init_detects_split_repo_and_omits_output_dir() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir_all(temp_dir.path().join("ui")).unwrap();
+    fs::write(temp_dir.path().join("ui/package.json"), "{}").unwrap();
+    fs::create_dir_all(temp_dir.path().join("api")).unwrap();
+    fs::write(
+        temp_dir.path().join("api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\nheisenberg = \"0.7\"\n",
+    )
+    .unwrap();
+
+    cargo_heisenberg()
+        .args(["heisenberg", "init"])
+        .current_dir(temp_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created heisenberg.toml"));
+
+    let content = fs::read_to_string(temp_dir.path().join("heisenberg.toml")).unwrap();
+    assert!(content.contains("[backend]"), "{content}");
+    assert!(content.contains("working_dir = \"./api\""), "{content}");
+    assert!(content.contains("working_dir = \"./ui\""), "{content}");
+    assert!(!content.contains("output_dir"), "{content}");
+}
+
+#[test]
+fn test_init_detects_virtual_workspace_backend() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir_all(temp_dir.path().join("web")).unwrap();
+    fs::write(temp_dir.path().join("web/package.json"), "{}").unwrap();
+    fs::write(
+        temp_dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(temp_dir.path().join("crates/server")).unwrap();
+    fs::write(
+        temp_dir.path().join("crates/server/Cargo.toml"),
+        "[package]\nname = \"my-server\"\nversion = \"0.1.0\"\n[dependencies]\nheisenberg = \"0.7\"\n",
+    )
+    .unwrap();
+
+    cargo_heisenberg()
+        .args(["heisenberg", "init"])
+        .current_dir(temp_dir.path())
+        .assert()
+        .success();
+
+    let content = fs::read_to_string(temp_dir.path().join("heisenberg.toml")).unwrap();
+    assert!(content.contains("package = \"my-server\""), "{content}");
+}
+
+#[test]
+fn test_build_works_in_split_repo_from_root_and_backend_subdir() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir(temp_dir.path().join(".git")).unwrap();
+
+    let ui = temp_dir.path().join("ui");
+    fs::create_dir_all(ui.join("node_modules")).unwrap();
+    fs::write(
+        ui.join("package.json"),
+        r#"{"scripts":{"build":"echo ui-built"}}"#,
+    )
+    .unwrap();
+
+    let api = temp_dir.path().join("api");
+    fs::create_dir_all(api.join("src")).unwrap();
+    fs::write(
+        api.join("Cargo.toml"),
+        "[package]\nname = \"cli-split-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(api.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    // From repo root (no root Cargo.toml, no heisenberg.toml)
+    cargo_heisenberg()
+        .args(["heisenberg", "build"])
+        .current_dir(temp_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Build complete"));
+
+    // From api/ subdirectory
+    cargo_heisenberg()
+        .args(["heisenberg", "build"])
+        .current_dir(&api)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Build complete"));
+}
+
 #[cfg(unix)]
 #[test]
 fn test_run_single_double_dash_forwards_app_args_to_binary() {
@@ -194,7 +286,7 @@ fn test_run_single_double_dash_forwards_app_args_to_binary() {
     .unwrap();
     fs::write(
         temp_dir.path().join("heisenberg.toml"),
-        "[spa]\nworking_dir = \"./web\"\noutput_dir = \"./web/dist\"\ndev_command = \"sleep 30\"\n",
+        "[spa]\nworking_dir = \"./web\"\ndev_command = \"sleep 30\"\n",
     )
     .unwrap();
 

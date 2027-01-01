@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "cargo-heisenberg",
+    "heisenberg-config",
     "heisenberg-macros",
 ]
 resolver = "2"
@@ -36,6 +37,7 @@ rocket = ["dep:rocket"]
 
 [dependencies]
 # Core dependencies
+heisenberg-config = { path = "heisenberg-config", version = "0.7.1" }
 heisenberg-macros = { path = "heisenberg-macros", version = "0.7.1" }
 tokio = { version = "1.35", features = ["full"] }
 tower = "0.4"

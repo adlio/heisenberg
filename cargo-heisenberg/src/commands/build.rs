@@ -13,28 +13,22 @@ pub fn run(cargo_args: Vec<String>) -> Result<()> {
 
 /// Run the build command in the specified directory.
 pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
-    // Load the config, or infer it from the project structure
-    let spas = match infer::load_config(base_dir)? {
-        Some(spas) => spas,
-        None => vec![infer_spa_config(base_dir)?],
-    };
+    let project = infer::resolve_project(base_dir, &cargo_args)?;
 
     // Build all SPAs
-    for (idx, spa) in spas.iter().enumerate() {
-        if spas.len() > 1 {
+    for (idx, spa) in project.spas.iter().enumerate() {
+        if project.spas.len() > 1 {
             println!("📦 Building SPA {} at {:?}", idx + 1, spa.working_dir);
         }
-        build_spa(spa, base_dir)?;
+        build_spa(spa, &project.config_dir)?;
     }
 
     // Run cargo build
     println!("🦀 Running cargo build...");
-    let status = Command::new("cargo")
-        .arg("build")
-        .args(&cargo_args)
-        .current_dir(base_dir)
-        .status()
-        .context("Failed to run cargo build")?;
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build");
+    infer::apply_backend_args(&mut cmd, &project.backend, &cargo_args);
+    let status = cmd.status().context("Failed to run cargo build")?;
 
     if !status.success() {
         anyhow::bail!("cargo build failed");
@@ -99,67 +93,12 @@ fn build_spa(spa: &SpaConfig, base_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn infer_spa_config(base_dir: &Path) -> Result<SpaConfig> {
-    let working_dir = infer::find_frontend_dir(base_dir)?;
-    let abs_working_dir = base_dir.join(&working_dir);
-    let output_dir = infer::find_output_dir(&abs_working_dir);
-    let build_command = infer::infer_build_command(&abs_working_dir);
-
-    Ok(SpaConfig {
-        name: None,
-        working_dir,
-        output_dir: output_dir
-            .strip_prefix(base_dir)
-            .unwrap_or(&output_dir)
-            .to_path_buf(),
-        dev_command: None,
-        build_command,
-        dev_server: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
-    #[test]
-    fn test_infer_spa_config_sets_working_and_output_dir() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert_eq!(config.working_dir, PathBuf::from("./web"));
-        assert!(config.output_dir.starts_with("./web") || config.output_dir.starts_with("web"));
-    }
-
-    #[test]
-    fn test_infer_spa_config_includes_build_command() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(
-            temp.path().join("web/package.json"),
-            r#"{"scripts":{"build":"vite build"}}"#,
-        )
-        .unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert_eq!(config.build_command, Some("npm run build".to_string()));
-    }
-
-    #[test]
-    fn test_infer_spa_config_no_dev_fields() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert!(config.dev_command.is_none());
-        assert!(config.dev_server.is_none());
-    }
 
     #[test]
     fn test_build_spa_runs_build_command() {
@@ -172,7 +111,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/build"),
+            output_dir: Some(PathBuf::from("./web/build")),
             dev_command: None,
             build_command: Some("echo done".to_string()),
             dev_server: None,
@@ -193,7 +132,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/build"),
+            output_dir: Some(PathBuf::from("./web/build")),
             dev_command: None,
             build_command: Some("false".to_string()), // exits with code 1
             dev_server: None,
@@ -219,7 +158,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/build"),
+            output_dir: Some(PathBuf::from("./web/build")),
             dev_command: None,
             build_command: Some("echo done".to_string()),
             dev_server: None,
@@ -245,7 +184,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/build"),
+            output_dir: None,
             dev_command: None,
             build_command: None, // should default to "npm run build"
             dev_server: None,
@@ -265,7 +204,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/dist"),
+            output_dir: None,
             dev_command: None,
             build_command: Some(r#"echo "step 1" > marker.txt && echo done"#.to_string()),
             dev_server: None,
@@ -285,7 +224,7 @@ mod tests {
         let config = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/dist"),
+            output_dir: None,
             dev_command: None,
             build_command: Some("   ".to_string()),
             dev_server: None,
@@ -304,7 +243,7 @@ mod tests {
         let spa = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/dist"),
+            output_dir: None,
             dev_command: None,
             build_command: Some("echo ok".to_string()),
             dev_server: None,
@@ -336,6 +275,36 @@ mod tests {
         let (install, build) = resolve_build_plan(&explicit_bun, &web).unwrap();
         assert_eq!(install.as_deref(), Some("bun install"));
         assert_eq!(build, "bun run build");
+    }
+
+    #[test]
+    fn test_run_in_dir_split_repo_zero_config_and_from_subdir() {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+
+        // Frontend in ./ui with a fast no-op build script
+        let ui = temp.path().join("ui");
+        fs::create_dir_all(ui.join("node_modules")).unwrap();
+        fs::write(
+            ui.join("package.json"),
+            r#"{"scripts":{"build":"echo built-ui"}}"#,
+        )
+        .unwrap();
+
+        // Rust backend in ./api (no Cargo.toml at repo root!)
+        let api = temp.path().join("api");
+        fs::create_dir_all(api.join("src")).unwrap();
+        fs::write(
+            api.join("Cargo.toml"),
+            "[package]\nname = \"split-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(api.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Works from repo root without heisenberg.toml or root Cargo.toml
+        run_in_dir(temp.path(), vec![]).unwrap();
+        // Also works when invoked from inside api/
+        run_in_dir(&api, vec![]).unwrap();
     }
 
     #[test]

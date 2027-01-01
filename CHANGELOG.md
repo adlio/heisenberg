@@ -9,14 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support for non-root Rust backends (e.g. `api/` + `ui/` split repositories with no root `Cargo.toml`) and virtual Cargo workspaces (`[workspace]` without `[package]`), both zero-config via bounded discovery and explicitly via the new optional `[backend]` section (`working_dir`, `package`, `bin`) in `heisenberg.toml`.
+- `embed_spa!`, `Heisenberg::route`, and `cargo heisenberg` now walk up ancestor directories (bounded by `.git` and 16 levels) to find a repo-root `heisenberg.toml`, automatically rebasing relative frontend paths and allowing `cargo heisenberg run`/`build` to be invoked from subdirectories.
+- Bounded monorepo-safe discovery: skips all directory scanning when `heisenberg.toml` exists, limits zero-config scans to depth 1 (max 64 subdirectories, max 32 workspace members without invoking `cargo metadata`), and bails out early with copy-pasteable TOML snippets when layouts are ambiguous or exceed limits.
+- `cargo heisenberg init` now detects arbitrary frontend directory names, multi-SPA layouts, split-repo backends, and virtual Cargo workspaces while omitting inferred `output_dir`.
 - Actix-web `spa_handler` now streams request uploads end-to-end via `web::Payload` instead of buffering request bodies in memory.
 - Rocket embed mode now supports `If-None-Match` → `304 Not Modified` conditional GET responses (matching Axum and Actix).
 - Dedicated `HeisenbergError::Proxy { message, hint }` variant returned by `HeisenbergError::proxy()` and `ProxyService::forward_stream`.
 
 ### Changed
 
+- **Breaking**: `SpaConfig.output_dir` is now `Option<PathBuf>` and optional in `heisenberg.toml` (inferred from `working_dir` when omitted); `HeisenbergConfig` adds `pub backend: Option<BackendConfig>`.
 - **Breaking**: `HeisenbergService<S>` now implements `tower::Service<Request<axum::body::Body>>` directly, removing the `TypeId`/`Any` downcast workaround and buffered fallback path.
 - **Breaking**: `ProxyService::forward_stream` is now the public streaming request forwarding API.
+- Simplified `examples/rocket-vue/heisenberg.toml` and `examples/rocket-multi-spa/heisenberg.toml` by omitting inferred `output_dir`, updated `README.md` for 0.8.0 layouts and single-`--` CLI usage, and added a 0.7 → 0.8 migration guide.
 
 ### Fixed
 
@@ -25,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **Breaking**: Removed deprecated `StaticFileService` (`services::static_files`), broken `config::resolve_output_dir`, redundant buffered `ProxyService::proxy_request` / `proxy_request_with_body`, body-dropping `adapters::actix::serve_spa` (use `spa_handler`), and GET-only `adapters::rocket::serve_spa` / `FullUri` / `spa_root` / `spa_catchall` (use `spa_routes()`).
+
+### Internal
+
+- Added internal `heisenberg-config` workspace crate unifying `heisenberg.toml` parsing (including optional `[backend]` and optional `spa.output_dir`), `PackageManager` detection, path rebasing, and bounded monorepo-safe project discovery.
 
 ## [0.7.1] - 2026-12-31
 

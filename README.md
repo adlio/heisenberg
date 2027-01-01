@@ -10,7 +10,7 @@ Heisenberg serves SPAs from Rust web applications. It switches between proxy mod
 
 ## How It Works
 
-In development, run `cargo heisenberg run`. This starts your frontend dev server and your Rust backend, proxying frontend requests (including WebSocket HMR) to the dev server.
+In development, run `cargo heisenberg run`. This starts your frontend dev server and your Rust backend, proxying frontend requests (including WebSocket HMR in Axum, Server-Sent Events, and streaming uploads/downloads) to the dev server.
 
 For release builds, run `cargo heisenberg build --release`. This builds your frontend, then compiles the assets into your Rust binary using the `embed_spa!` macro.
 
@@ -20,7 +20,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-heisenberg = "0.7"
+heisenberg = "0.8"
 axum = "0.7"
 tokio = { version = "1.35", features = ["full"] }
 rust-embed = "8.6"
@@ -77,29 +77,63 @@ cargo heisenberg run     # Start frontend + backend with split-pane TUI
 
 Add `--no-tui` to `cargo heisenberg run` for plain output (useful for copying error messages).
 
-Other flags are passed to Cargo, as in `cargo heisenberg run --release`. To pass arguments to your own program, put them after a second `--`: `cargo heisenberg run -- -- --port 8080`.
+Other flags are passed to Cargo, as in `cargo heisenberg run --release` or `cargo heisenberg build --release --manifest-path api/Cargo.toml`. To pass arguments to your own binary, put them after a single `--`:
+
+```bash
+cargo heisenberg run -- --port 8080
+cargo heisenberg run --no-tui --release -- --port 8080
+```
+
+You can run `cargo heisenberg run` and `cargo heisenberg build` from either the repository root or from inside a backend crate subdirectory (such as `api/`).
 
 ## Configuration
 
-### When You Don't Need heisenberg.toml
+### When You Don't Need `heisenberg.toml`
 
-The plugin auto-detects your frontend if you have a single SPA in `./web` or `./frontend`. No config file needed.
+No config file is required when your repository has a single unambiguous frontend and backend:
 
-The dev server's port is read from your `package.json` scripts or `vite.config.js`. Only literal numbers are detected. If your config computes the port, set it with `dev_server`.
+- **Standard layout**: root `Cargo.toml` with `./web`, `./frontend`, or any single subdirectory containing `package.json` (e.g. `./ui`).
+- **Split repository (no root `Cargo.toml`)**: a sibling Rust crate and frontend directory (e.g. `api/` + `ui/`). Both `cargo heisenberg` and `embed_spa!()` discover the sibling layout automatically.
+- **Virtual Cargo workspace**: a root `[workspace]` `Cargo.toml` where a single member depends on `heisenberg`.
 
-### When You Need heisenberg.toml
+The dev server's port is read from your `package.json` scripts or `vite.config.*`. Only literal numbers are detected. If your config computes the port dynamically, set it with `dev_server`.
 
-Create `heisenberg.toml` when you have:
+> **Large monorepos**: Zero-config discovery only scans immediate subdirectories (depth 1, capped at 64 directories / 32 workspace members). Adding a `heisenberg.toml` skips all directory scanning completely.
+
+### When You Need `heisenberg.toml`
+
+Create `heisenberg.toml` at your repository root when you have:
 - Multiple SPAs
-- A frontend in a non-standard directory
-- Custom build or dev commands
+- Multiple Rust crates / workspace members or a deeply nested backend (`[backend]`)
+- Custom `output_dir`, `build_command`, `dev_command`, or `dev_server`
+- A large monorepo where you want zero-scan O(1) resolution
 
-Single SPA example:
+Single SPA example (`output_dir` is inferred from `working_dir` unless overridden):
 
 ```toml
 [spa]
 working_dir = "./client"
-output_dir = "./client/dist"
+```
+
+Split repository or nested backend:
+
+```toml
+[backend]
+working_dir = "./services/api"
+
+[spa]
+working_dir = "./apps/ui"
+```
+
+Virtual Cargo workspace with explicit package/binary:
+
+```toml
+[backend]
+package = "my-server"
+bin = "server" # optional
+
+[spa]
+working_dir = "./web"
 ```
 
 Multiple SPAs:
@@ -108,15 +142,16 @@ Multiple SPAs:
 [[spa]]
 name = "app"
 working_dir = "./app"
-output_dir = "./app/dist"
 dev_server = "http://localhost:5173"
 
 [[spa]]
 name = "admin"
 working_dir = "./admin"
-output_dir = "./admin/dist"
+output_dir = "./admin/custom-dist" # optional override
 dev_server = "http://localhost:5174"
 ```
+
+`embed_spa!`, `Heisenberg::route`, and `cargo heisenberg` walk up ancestor directories (stopping at `.git`, max 16 levels) to find a repo-root `heisenberg.toml` and automatically rebase relative paths for nested backend crates.
 
 In your Rust code, reference named SPAs:
 
@@ -150,8 +185,7 @@ With `HEISENBERG_MODE=proxy cargo run` and Axum (`HeisenbergLayer`), your progra
 
 ### Axum (recommended)
 
-Axum is the only framework with all features supported, including WebSocket 
-proxying for Hot Module Reload (HMR).
+Axum is the only framework with all features supported, including WebSocket proxying for Hot Module Reload (HMR).
 
 ```rust
 let spa = heisenberg::embed_spa!();
@@ -168,8 +202,7 @@ Routes you define in Axum take precedence over the SPA's `/*`. Paths under `/api
 
 ### Actix-web
 
-In actix, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
-You'll need to hard-refresh to see JS app changes.
+In Actix-web, embed mode (including `ETag`/`304 Not Modified`) and streaming HTTP proxy mode both work, but proxy mode doesn't support WebSocket HMR. You'll need to hard-refresh to see JS app changes.
 
 ```rust
 let spa = heisenberg::embed_spa!();
@@ -187,8 +220,7 @@ HttpServer::new(move || {
 
 ### Rocket
 
-In rocket, embed and proxy modes both work, but proxy mode doesn't support Hot Module Reload.
-You'll need to hard-refresh to see JS app changes.
+In Rocket, embed mode (including `ETag`/`304 Not Modified`) and streaming HTTP proxy mode both work, but proxy mode doesn't support WebSocket HMR. You'll need to hard-refresh to see JS app changes.
 
 ```rust
 #[launch]
@@ -201,14 +233,27 @@ fn rocket() -> _ {
     rocket::build()
         .manage(config)
         .mount("/api", routes![hello])
-        .mount("/", spa_routes())
+        .mount("/", heisenberg::adapters::rocket::spa_routes())
 }
 ```
+
+## Migrating from 0.7 to 0.8
+
+- **Optional `output_dir`**: `SpaConfig.output_dir` is now `Option<PathBuf>` and can be omitted in `heisenberg.toml` (it is inferred from `working_dir`). Use `spa.resolved_output_dir(config_dir)` when reading it in Rust. `HeisenbergConfig` also adds `pub backend: Option<BackendConfig>`.
+- **Single `--` in `cargo heisenberg run`**: Replace `cargo heisenberg run -- -- --port 8080` with `cargo heisenberg run -- --port 8080`.
+- **Removed legacy adapter helpers**:
+  - Actix: replace `adapters::actix::serve_spa` with `adapters::actix::spa_handler` (now streams request bodies via `web::Payload`).
+  - Rocket: replace `adapters::rocket::serve_spa` / `FullUri` / `spa_root` / `spa_catchall` with `adapters::rocket::spa_routes()`.
+- **Removed deprecated services & helpers**:
+  - Removed `services::StaticFileService` (`services::static_files`) and `config::resolve_output_dir`.
+  - Replaced buffered `ProxyService::proxy_request` / `proxy_request_with_body` with streaming `ProxyService::forward_stream`.
+- **Tower service specialization**: `HeisenbergService<S>` now implements `tower::Service<Request<axum::body::Body>>` directly rather than being generic over arbitrary body types.
+- **Dedicated proxy error variant**: `HeisenbergError::proxy()` now returns `HeisenbergError::Proxy { message, hint }` instead of `HeisenbergError::Config`.
 
 ## Examples
 
 - [axum-sveltekit](examples/axum-sveltekit/) - Axum with SvelteKit
-- [axum-multi-spa](examples/axum-multi-spa/) - Multiple SPAs with Axum
+- [axum-multi-spa](examples/axum-multi-spa/) - Multiple SPAs with Axum (custom `output_dir`)
 - [actix-react](examples/actix-react/) - Actix-web with React
 - [rocket-vue](examples/rocket-vue/) - Rocket with Vue
 - [rocket-multi-spa](examples/rocket-multi-spa/) - Multiple SPAs with Rocket

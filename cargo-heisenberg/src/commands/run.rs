@@ -281,17 +281,12 @@ pub fn run(cargo_args: Vec<String>) -> Result<()> {
 /// Run the dev server command in the specified directory.
 pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
     let args = RunArgs::parse(cargo_args);
-
-    // Load the config, or infer it from the project structure
-    let spas = match infer::load_config(base_dir)? {
-        Some(spas) => spas,
-        None => vec![infer_spa_config(base_dir)?],
-    };
+    let project = infer::resolve_project(base_dir, &args.cargo_args)?;
 
     // Start all frontend dev servers
     let mut frontends: Vec<(usize, Child, String)> = Vec::new();
-    for (idx, spa) in spas.iter().enumerate() {
-        let working_dir = base_dir.join(&spa.working_dir);
+    for (idx, spa) in project.spas.iter().enumerate() {
+        let working_dir = project.config_dir.join(&spa.working_dir);
         let full_cmd = resolve_dev_command(spa, &working_dir);
 
         let frontend = match shell_command(&full_cmd)
@@ -313,15 +308,15 @@ pub fn run_in_dir(base_dir: &Path, cargo_args: Vec<String>) -> Result<()> {
         frontends.push((
             idx,
             frontend,
-            display_working_dir(base_dir, &spa.working_dir),
+            display_working_dir(&project.config_dir, &spa.working_dir),
         ));
     }
 
     // Start backend with env vars for proxy mode
-    let backend = match Command::new("cargo")
-        .arg("run")
-        .args(&args.cargo_args)
-        .current_dir(base_dir)
+    let mut backend_cmd = Command::new("cargo");
+    backend_cmd.arg("run");
+    infer::apply_backend_args(&mut backend_cmd, &project.backend, &args.cargo_args);
+    let backend = match backend_cmd
         .env("HEISENBERG_MODE", "proxy")
         .env("HEISENBERG_AUTOSTART_ORIGIN", "false")
         .stdout(Stdio::piped())
@@ -680,28 +675,6 @@ fn run_tui(mut frontends: Vec<(usize, Child, String)>, mut backend: Child) -> Re
     restore_result
 }
 
-fn infer_spa_config(base_dir: &Path) -> Result<SpaConfig> {
-    let working_dir = infer::find_frontend_dir(base_dir)?;
-    let abs_working_dir = base_dir.join(&working_dir);
-    let output_dir = infer::find_output_dir(&abs_working_dir);
-
-    // Use library's smart inference for dev command and port
-    let inferred = heisenberg::utils::infer_from_build_dir(&output_dir)
-        .unwrap_or_else(|_| heisenberg::utils::InferredConfig::default_for_dir(&output_dir));
-
-    Ok(SpaConfig {
-        name: None,
-        working_dir,
-        output_dir: output_dir
-            .strip_prefix(base_dir)
-            .unwrap_or(&output_dir)
-            .to_path_buf(),
-        dev_command: Some(inferred.dev_command.join(" ")),
-        build_command: None,
-        dev_server: Some(inferred.dev_url),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,46 +734,6 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_spa_config_sets_working_and_output_dir() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert_eq!(config.working_dir, PathBuf::from("./web"));
-    }
-
-    #[test]
-    fn test_infer_spa_config_includes_dev_command() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert!(config.dev_command.is_some());
-    }
-
-    #[test]
-    fn test_infer_spa_config_includes_dev_server() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert!(config.dev_server.is_some());
-    }
-
-    #[test]
-    fn test_infer_spa_config_no_build_command() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("web")).unwrap();
-        fs::write(temp.path().join("web/package.json"), "{}").unwrap();
-
-        let config = infer_spa_config(temp.path()).unwrap();
-        assert!(config.build_command.is_none());
-    }
-
-    #[test]
     fn test_check_needs_install_false_without_package_json() {
         let temp = TempDir::new().unwrap();
         assert!(!check_needs_install(
@@ -820,7 +753,7 @@ mod tests {
         let spa = SpaConfig {
             name: None,
             working_dir: PathBuf::from("./web"),
-            output_dir: PathBuf::from("./web/dist"),
+            output_dir: None,
             dev_command: None,
             build_command: None,
             dev_server: None,
@@ -1123,6 +1056,11 @@ mod tests {
 
         // First frontend starts cleanly, second working_dir doesn't exist -> first is cleaned up
         let temp = TempDir::new().unwrap();
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
         let app = temp.path().join("app");
         fs::create_dir_all(app.join("node_modules")).unwrap();
         fs::write(app.join("package.json"), "{}").unwrap();
@@ -1132,13 +1070,11 @@ mod tests {
 [[spa]]
 name = "app"
 working_dir = "./app"
-output_dir = "./app/dist"
 dev_command = "echo ok"
 
 [[spa]]
 name = "missing"
 working_dir = "./does-not-exist"
-output_dir = "./does-not-exist/dist"
 dev_command = "echo ok"
 "#,
         )
